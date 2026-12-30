@@ -12,9 +12,9 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class GitHubFetcher(
     private val client: OkHttpClient = NetworkClient.httpClient
@@ -260,9 +260,8 @@ class GitHubFetcher(
         val isRateLimit = code == 429 || (code == 403 && (rateLimitRemaining == "0" || body.contains("rate limit", ignoreCase = true)))
         if (isRateLimit) {
             val resetText = rateLimitReset?.toLongOrNull()?.let { epoch ->
-                val formatted = DateTimeFormatter.ofPattern("HH:mm")
-                    .withZone(ZoneId.systemDefault())
-                    .format(Instant.ofEpochSecond(epoch))
+                val formatted = SimpleDateFormat("HH:mm", Locale.getDefault())
+                    .format(Date(epoch * 1000L))
                 " Tente novamente após $formatted."
             }.orEmpty()
             return FetchResult.Error(
