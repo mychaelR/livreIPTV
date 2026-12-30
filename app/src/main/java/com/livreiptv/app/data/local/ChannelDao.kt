@@ -25,12 +25,12 @@ interface ChannelDao {
     @Query(
         """
         SELECT
-            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 0 THEN 1 ELSE 0 END), 0) AS liveCount,
-            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 1 THEN 1 ELSE 0 END), 0) AS moviesCount,
-            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 2 THEN 1 ELSE 0 END), 0) AS seriesCount,
-            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.isFavorite = 1 THEN 1 ELSE 0 END), 0) AS favoritesCount,
-            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) THEN 1 ELSE 0 END), 0) AS totalNotHidden,
-            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND c.healthStatus = 2 THEN 1 ELSE 0 END), 0) AS offlineCount,
+            COALESCE(COUNT(DISTINCT CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 0 THEN (CASE WHEN c.normalizedBaseName != '' THEN 'k' || c.contentType || ':' || c.normalizedBaseName ELSE 'i' || c.id END) END), 0) AS liveCount,
+            COALESCE(COUNT(DISTINCT CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 1 THEN (CASE WHEN c.normalizedBaseName != '' THEN 'k' || c.contentType || ':' || c.normalizedBaseName ELSE 'i' || c.id END) END), 0) AS moviesCount,
+            COALESCE(COUNT(DISTINCT CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 2 THEN (CASE WHEN c.normalizedBaseName != '' THEN 'k' || c.contentType || ':' || c.normalizedBaseName ELSE 'i' || c.id END) END), 0) AS seriesCount,
+            COALESCE(COUNT(DISTINCT CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.isFavorite = 1 THEN (CASE WHEN c.normalizedBaseName != '' THEN 'k' || c.contentType || ':' || c.normalizedBaseName ELSE 'i' || c.id END) END), 0) AS favoritesCount,
+            COALESCE(COUNT(DISTINCT CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) THEN (CASE WHEN c.normalizedBaseName != '' THEN 'k' || c.contentType || ':' || c.normalizedBaseName ELSE 'i' || c.id END) END), 0) AS totalNotHidden,
+            COALESCE(COUNT(DISTINCT CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND c.healthStatus = 2 THEN (CASE WHEN c.normalizedBaseName != '' THEN 'k' || c.contentType || ':' || c.normalizedBaseName ELSE 'i' || c.id END) END), 0) AS offlineCount,
             COALESCE(SUM(CASE WHEN c.isHidden = 1 THEN 1 ELSE 0 END), 0) AS hiddenChannelsCount
         FROM channels c
         LEFT JOIN groups g ON g.originalName = c.originalGroup
@@ -68,14 +68,26 @@ interface ChannelDao {
               OR c.normalizedBaseName = ''
               OR NOT EXISTS (
                   SELECT 1 FROM channels c2
-                  WHERE c2.originalGroup = c.originalGroup
+                  LEFT JOIN groups g2 ON g2.originalName = c2.originalGroup
+                  WHERE c2.contentType = c.contentType
                     AND c2.normalizedBaseName = c.normalizedBaseName
                     AND c2.isHidden = 0
+                    AND (g2.isHidden IS NULL OR g2.isHidden = 0)
+                    AND (:isFavorites = 0 OR c2.isFavorite = 1)
+                    AND (:groupFilter IS NULL OR c2.originalGroup = :groupFilter)
                     AND (:onlyOnline = 0 OR c2.healthStatus = 1)
                     AND (:showOffline = 1 OR c2.healthStatus != 2)
                     AND (
-                        c2.qualityRank > c.qualityRank
-                        OR (c2.qualityRank = c.qualityRank AND c2.id < c.id)
+                        (CASE c2.healthStatus WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END)
+                            < (CASE c.healthStatus WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END)
+                        OR (
+                            (CASE c2.healthStatus WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END)
+                                = (CASE c.healthStatus WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END)
+                            AND (
+                                c2.qualityRank > c.qualityRank
+                                OR (c2.qualityRank = c.qualityRank AND c2.id < c.id)
+                            )
+                        )
                     )
               )
           )
@@ -163,6 +175,57 @@ interface ChannelDao {
 
     @Query("SELECT stableKey FROM channels WHERE sourceId = :sourceId")
     suspend fun getKeysBySource(sourceId: Long): List<String>
+
+    @Query("SELECT * FROM channels WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): ChannelEntity?
+
+    /**
+     * Fontes alternativas para o mesmo canal logico (mesmo tipo + nome normalizado),
+     * vindas de outras listas/fontes. Prioriza online > nao verificado > offline,
+     * depois maior qualidade e menor id.
+     */
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        LEFT JOIN groups g ON g.originalName = c.originalGroup
+        WHERE c.isHidden = 0
+          AND (g.isHidden IS NULL OR g.isHidden = 0)
+          AND c.contentType = :contentType
+          AND c.normalizedBaseName = :baseName
+          AND c.normalizedBaseName != ''
+          AND c.id != :excludeId
+        ORDER BY
+          CASE c.healthStatus WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END ASC,
+          c.qualityRank DESC,
+          c.id ASC
+        LIMIT 12
+        """
+    )
+    suspend fun getAlternatives(contentType: Int, baseName: String, excludeId: Long): List<ChannelEntity>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        LEFT JOIN groups g ON g.originalName = c.originalGroup
+        WHERE c.isHidden = 0
+          AND (g.isHidden IS NULL OR g.isHidden = 0)
+          AND (c.healthStatus = 0 OR c.lastCheckedAt < :staleBefore)
+        ORDER BY c.isFavorite DESC, c.qualityRank DESC, c.id ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun getDueForHealthCheck(staleBefore: Long, limit: Int): List<ChannelEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM channels c
+        LEFT JOIN groups g ON g.originalName = c.originalGroup
+        WHERE c.isHidden = 0
+          AND (g.isHidden IS NULL OR g.isHidden = 0)
+          AND (c.healthStatus = 0 OR c.lastCheckedAt < :staleBefore)
+        """
+    )
+    suspend fun countDueForHealthCheck(staleBefore: Long): Int
 
     @Query("SELECT * FROM channels WHERE sourceId = :sourceId")
     suspend fun getBySource(sourceId: Long): List<ChannelEntity>

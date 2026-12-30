@@ -11,9 +11,12 @@ import com.livreiptv.app.data.local.HomeCounts
 import com.livreiptv.app.data.remote.FetchResult
 import com.livreiptv.app.data.remote.HealthCheckProgress
 import com.livreiptv.app.data.repository.ChannelRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -72,7 +75,9 @@ class HomeViewModel(
 
     companion object {
         const val PAGE_SIZE = 100
-        const val AUTO_HEALTH_LIMIT = 150
+        const val AUTO_HEALTH_BATCH = 250
+        const val AUTO_STALE_AFTER_MS = 10 * 60 * 1000L
+        const val AUTO_POLL_INTERVAL_MS = 10_000L
     }
 
     private val _selectedTab = MutableStateFlow(HomeTab.LIVE)
@@ -89,7 +94,6 @@ class HomeViewModel(
     private val _healthProgress = MutableStateFlow(HealthCheckProgress())
     val healthProgress: StateFlow<HealthCheckProgress> = _healthProgress.asStateFlow()
     private var healthCheckJob: Job? = null
-    private var hasAutoChecked = false
 
     private val baseFilterParams = combine(
         _selectedTab,
@@ -181,15 +185,75 @@ class HomeViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HomeUiState())
 
     init {
+        // Verificacao automatica em background: recheca canais nunca verificados
+        // e canais com verificacao antiga, inclusive os marcados offline (podem voltar).
         viewModelScope.launch {
-            val count = repository.getChannelCount()
-            if (!hasAutoChecked && count > 0) {
-                hasAutoChecked = true
-                val targets = repository.getTopChannelsForHealthCheck(AUTO_HEALTH_LIMIT)
-                runHealthCheckInternal(targets, notifyOnComplete = false)
+            while (isActive) {
+                if (!_healthProgress.value.isRunning && healthCheckJob?.isActive != true) {
+                    launchAutoHealthCheck()
+                }
+                delay(AUTO_POLL_INTERVAL_MS)
             }
         }
     }
+
+    private fun launchAutoHealthCheck() {
+        healthCheckJob = viewModelScope.launch {
+            try {
+                val staleBefore = System.currentTimeMillis() - AUTO_STALE_AFTER_MS
+                val first = repository.getChannelsDueForHealthCheck(staleBefore, 1)
+                if (first.isEmpty()) return@launch
+                val totalDue = repository.countChannelsDueForHealthCheck(staleBefore).coerceAtLeast(1)
+                var baseChecked = 0
+                var baseOnline = 0
+                var baseOffline = 0
+
+                while (isActive) {
+                    val batch = repository.getChannelsDueForHealthCheck(staleBefore, AUTO_HEALTH_BATCH)
+                    if (batch.isEmpty()) break
+                    var lastChecked = 0
+                    var lastOnline = 0
+                    var lastOffline = 0
+                    repository.runHealthCheck(batch) { p ->
+                        lastChecked = p.checked
+                        lastOnline = p.online
+                        lastOffline = p.offline
+                        _healthProgress.value = HealthCheckProgress(
+                            checked = baseChecked + p.checked,
+                            total = maxOf(totalDue, baseChecked + p.total),
+                            online = baseOnline + p.online,
+                            offline = baseOffline + p.offline,
+                            isRunning = true
+                        )
+                    }
+                    baseChecked += lastChecked
+                    baseOnline += lastOnline
+                    baseOffline += lastOffline
+                    _healthProgress.value = HealthCheckProgress(
+                        checked = baseChecked,
+                        total = maxOf(totalDue, baseChecked),
+                        online = baseOnline,
+                        offline = baseOffline,
+                        isRunning = true
+                    )
+                }
+                _healthProgress.value = HealthCheckProgress(
+                    checked = baseChecked,
+                    total = maxOf(totalDue, baseChecked),
+                    online = baseOnline,
+                    offline = baseOffline,
+                    isRunning = false
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _healthProgress.update { it.copy(isRunning = false) }
+            }
+        }
+    }
+
+    suspend fun getPlaybackCandidates(channelId: Long): List<ChannelEntity> =
+        repository.getPlaybackCandidates(channelId)
 
     private fun tabToFilter(tab: HomeTab): Pair<Boolean, Int> = when (tab) {
         HomeTab.LIVE -> false to ChannelContentType.LIVE
@@ -242,17 +306,12 @@ class HomeViewModel(
     }
 
     fun startBatchHealthCheck(limit: Int = 500) {
-        if (_healthProgress.value.isRunning) return
+        if (_healthProgress.value.isRunning || healthCheckJob?.isActive == true) return
         viewModelScope.launch {
-            val (isFav, type) = tabToFilter(_selectedTab.value)
-            val targets = repository.getUncheckedChannelsForSection(
-                isFavorites = isFav,
-                contentType = type,
-                groupFilter = _selectedGroup.value,
-                limit = limit
-            )
+            val staleBefore = System.currentTimeMillis() - AUTO_STALE_AFTER_MS
+            val targets = repository.getChannelsDueForHealthCheck(staleBefore, limit)
             if (targets.isEmpty()) {
-                _message.value = "Todos os canais desta aba/grupo já foram verificados."
+                _message.value = "Todos os canais já foram verificados recentemente."
                 return@launch
             }
             runHealthCheckInternal(targets, notifyOnComplete = true)

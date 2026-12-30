@@ -6,7 +6,6 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,12 +60,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -118,6 +121,22 @@ fun HomeScreen(
     var showExportDialog by remember { mutableStateOf(false) }
     var showHealthMenu by remember { mutableStateOf(false) }
     var pendingExportFavoritesOnly by remember { mutableStateOf(false) }
+
+    // Foco inicial no primeiro canal ao entrar na tela (navegação por controle remoto)
+    val firstChannelFocusRequester = remember { FocusRequester() }
+    var initialFocusDone by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.visibleChannels.firstOrNull()?.id, state.selectedTab) {
+        if (!initialFocusDone && state.visibleChannels.isNotEmpty()) {
+            repeat(5) {
+                if (runCatching { firstChannelFocusRequester.requestFocus() }.isSuccess) {
+                    initialFocusDone = true
+                    return@LaunchedEffect
+                }
+                kotlinx.coroutines.delay(60)
+            }
+        }
+    }
 
     // Seleciona automaticamente o primeiro canal visível para preview se nenhum estiver selecionado
     LaunchedEffect(state.visibleChannels) {
@@ -233,7 +252,12 @@ fun HomeScreen(
                         onClick = {
                             if (healthProgress.isRunning) viewModel.cancelHealthCheck()
                             else showHealthMenu = true
-                        }
+                        },
+                        modifier = Modifier.tvFocusable(
+                            shape = CircleShape,
+                            focusedBorderWidth = 2.dp,
+                            focusedScale = 1.05f
+                        )
                     ) {
                         Icon(
                             imageVector = Icons.Default.NetworkCheck,
@@ -276,15 +300,36 @@ fun HomeScreen(
                     }
                 }
 
-                IconButton(onClick = { showExportDialog = true }) {
+                IconButton(
+                    onClick = { showExportDialog = true },
+                    modifier = Modifier.tvFocusable(
+                        shape = CircleShape,
+                        focusedBorderWidth = 2.dp,
+                        focusedScale = 1.05f
+                    )
+                ) {
                     Icon(Icons.Default.FileDownload, contentDescription = "Exportar .m3u", tint = Color.White)
                 }
                 if (state.hiddenCount > 0) {
-                    IconButton(onClick = onOpenHidden) {
+                    IconButton(
+                        onClick = onOpenHidden,
+                        modifier = Modifier.tvFocusable(
+                            shape = CircleShape,
+                            focusedBorderWidth = 2.dp,
+                            focusedScale = 1.05f
+                        )
+                    ) {
                         Icon(Icons.Default.VisibilityOff, contentDescription = "Ocultos", tint = Color.White)
                     }
                 }
-                IconButton(onClick = onOpenSources) {
+                IconButton(
+                    onClick = onOpenSources,
+                    modifier = Modifier.tvFocusable(
+                        shape = CircleShape,
+                        focusedBorderWidth = 2.dp,
+                        focusedScale = 1.05f
+                    )
+                ) {
                     Icon(Icons.Default.CloudDownload, contentDescription = "Fontes", tint = Color.White)
                 }
             }
@@ -396,13 +441,16 @@ fun HomeScreen(
                                     index = index + 1,
                                     channel = channel,
                                     selected = isSelected,
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(firstChannelFocusRequester)
+                                    } else {
+                                        Modifier
+                                    },
                                     onFocus = { selectedChannel = channel },
                                     onClick = {
-                                        if (isSelected) {
-                                            onChannelClick(channel)
-                                        } else {
-                                            selectedChannel = channel
-                                        }
+                                        // Um único OK já abre o canal em tela cheia
+                                        selectedChannel = channel
+                                        onChannelClick(channel)
                                     }
                                 )
                             }
@@ -454,6 +502,7 @@ fun HomeScreen(
                             // Preview 16:9 com vídeo ao vivo do canal selecionado
                             ChannelLivePreviewBox(
                                 channel = activeChannel,
+                                loadCandidates = viewModel::getPlaybackCandidates,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(16f / 9f),
@@ -687,6 +736,7 @@ private fun NumberedChannelRow(
     index: Int,
     channel: ChannelEntity,
     selected: Boolean,
+    modifier: Modifier = Modifier,
     onFocus: () -> Unit,
     onClick: () -> Unit
 ) {
@@ -701,7 +751,7 @@ private fun NumberedChannelRow(
     }
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(if (highlight) Color.White else Color.Transparent)
@@ -714,7 +764,6 @@ private fun NumberedChannelRow(
                 color = if (isFocused) Color(0xFF38BDF8) else Color.Transparent,
                 shape = RoundedCornerShape(8.dp)
             )
-            .focusable()
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -760,14 +809,38 @@ private fun NumberedChannelRow(
 @Composable
 private fun ChannelLivePreviewBox(
     channel: ChannelEntity,
+    loadCandidates: suspend (Long) -> List<ChannelEntity>,
     modifier: Modifier = Modifier,
     onExpandFullscreen: () -> Unit
 ) {
     val context = LocalContext.current
-    var isBuffering by remember(channel.streamUrl) { mutableStateOf(true) }
-    var hasError by remember(channel.streamUrl) { mutableStateOf(false) }
 
-    val previewPlayer = remember(channel.streamUrl) {
+    // Preview com fallback automático entre fontes alternativas do mesmo canal
+    var candidateUrls by remember(channel.id, channel.streamUrl) {
+        mutableStateOf(listOf(channel.streamUrl))
+    }
+    var urlIndex by remember(channel.id, channel.streamUrl) { mutableIntStateOf(0) }
+
+    LaunchedEffect(channel.id, channel.streamUrl) {
+        val loaded = runCatching { loadCandidates(channel.id) }.getOrNull().orEmpty()
+        val urls = loaded.map { it.streamUrl }.filter { it.isNotBlank() }.distinct()
+        if (urls.isEmpty()) return@LaunchedEffect
+        val ordered = if (urls.first() == channel.streamUrl) {
+            urls
+        } else {
+            listOf(channel.streamUrl) + urls.filter { it != channel.streamUrl }
+        }
+        candidateUrls = ordered
+    }
+
+    val activeUrl = candidateUrls.getOrElse(urlIndex) { channel.streamUrl }
+    var isBuffering by remember(activeUrl) { mutableStateOf(true) }
+    var hasError by remember(activeUrl) { mutableStateOf(false) }
+
+    val latestUrls by rememberUpdatedState(candidateUrls)
+    val latestIndex by rememberUpdatedState(urlIndex)
+
+    val previewPlayer = remember(activeUrl) {
         val dataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(NetworkClient.PLAYER_USER_AGENT)
             .setDefaultRequestProperties(mapOf("Accept" to "*/*"))
@@ -779,7 +852,7 @@ private fun ChannelLivePreviewBox(
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
-                setMediaItem(MediaItem.fromUri(channel.streamUrl))
+                setMediaItem(MediaItem.fromUri(activeUrl))
                 playWhenReady = true
                 prepare()
             }
@@ -793,8 +866,15 @@ private fun ChannelLivePreviewBox(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                isBuffering = false
-                hasError = true
+                val nextIndex = latestIndex + 1
+                if (nextIndex < latestUrls.size) {
+                    isBuffering = true
+                    hasError = false
+                    urlIndex = nextIndex
+                } else {
+                    isBuffering = false
+                    hasError = true
+                }
             }
         }
         previewPlayer.addListener(listener)

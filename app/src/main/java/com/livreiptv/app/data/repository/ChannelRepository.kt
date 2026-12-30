@@ -10,8 +10,10 @@ import com.livreiptv.app.data.local.HomeCounts
 import com.livreiptv.app.data.local.PlaylistSourceEntity
 import com.livreiptv.app.data.parser.ChannelQuality
 import com.livreiptv.app.data.parser.ContentClassifier
+import com.livreiptv.app.data.parser.GroupNameFormatter
 import com.livreiptv.app.data.parser.M3uExporter
 import com.livreiptv.app.data.parser.M3uParser
+import com.livreiptv.app.data.parser.MarkdownPlaylistParser
 import com.livreiptv.app.data.parser.ParsedChannel
 import com.livreiptv.app.data.remote.FetchResult
 import com.livreiptv.app.data.remote.GitHubFetcher
@@ -31,6 +33,13 @@ data class SyncSummary(
     val totalParsed: Int,
     val inserted: Int,
     val updated: Int
+)
+
+data class MarkdownImportResult(
+    val summary: SyncSummary,
+    val playlistsFound: Int,
+    val playlistsImported: Int,
+    val failures: List<String>
 )
 
 class ChannelRepository(
@@ -99,6 +108,35 @@ class ChannelRepository(
             channelDao.getTopForHealthCheck(limit)
         }
 
+    suspend fun getChannelsDueForHealthCheck(staleBefore: Long, limit: Int): List<ChannelEntity> =
+        withContext(Dispatchers.IO) {
+            channelDao.getDueForHealthCheck(staleBefore, limit)
+        }
+
+    suspend fun countChannelsDueForHealthCheck(staleBefore: Long): Int =
+        withContext(Dispatchers.IO) {
+            channelDao.countDueForHealthCheck(staleBefore)
+        }
+
+    /**
+     * Retorna o canal clicado seguido das fontes alternativas (outras listas)
+     * para o mesmo canal logico, sem URLs duplicadas.
+     */
+    suspend fun getPlaybackCandidates(channelId: Long): List<ChannelEntity> =
+        withContext(Dispatchers.IO) {
+            val primary = channelDao.getById(channelId) ?: return@withContext emptyList()
+            val alternatives = if (primary.normalizedBaseName.isNotBlank()) {
+                channelDao.getAlternatives(
+                    contentType = primary.contentType,
+                    baseName = primary.normalizedBaseName,
+                    excludeId = primary.id
+                )
+            } else {
+                emptyList()
+            }
+            (listOf(primary) + alternatives).distinctBy { it.streamUrl }
+        }
+
     suspend fun setFavorite(channelId: Long, favorite: Boolean) = withContext(Dispatchers.IO) {
         channelDao.setFavorite(channelId, favorite)
     }
@@ -154,6 +192,23 @@ class ChannelRepository(
         channelDao.updateHealth(
             id = channelId,
             status = com.livreiptv.app.data.local.HealthStatus.OFFLINE,
+            checkedAt = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun markChannelOnline(channelId: Long) = withContext(Dispatchers.IO) {
+        channelDao.updateHealth(
+            id = channelId,
+            status = com.livreiptv.app.data.local.HealthStatus.ONLINE,
+            checkedAt = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun markChannelHealth(channelId: Long, online: Boolean) = withContext(Dispatchers.IO) {
+        channelDao.updateHealth(
+            id = channelId,
+            status = if (online) com.livreiptv.app.data.local.HealthStatus.ONLINE
+            else com.livreiptv.app.data.local.HealthStatus.OFFLINE,
             checkedAt = System.currentTimeMillis()
         )
     }
@@ -261,6 +316,79 @@ class ChannelRepository(
             }
         }
 
+    /**
+     * Importa um arquivo .md remoto: extrai todos os links .m3u/.m3u8 e importa cada lista.
+     */
+    suspend fun importMarkdownRemote(markdownUrl: String, displayName: String): FetchResult<MarkdownImportResult> {
+        return when (val content = gitHubFetcher.downloadTextUtf8(markdownUrl)) {
+            is FetchResult.Error -> content
+            is FetchResult.Success -> importMarkdownContent(
+                markdown = content.data,
+                baseUrl = GitHubFetcher.normalizeDirectUrl(markdownUrl),
+                displayName = displayName
+            )
+        }
+    }
+
+    suspend fun importMarkdownLocal(uri: Uri, displayName: String): FetchResult<MarkdownImportResult> =
+        withContext(Dispatchers.IO) {
+            try {
+                val text = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    stream.reader(StandardCharsets.UTF_8).readText().removePrefix("\uFEFF")
+                } ?: return@withContext FetchResult.Error("Não foi possível abrir o arquivo \"$displayName\".")
+                importMarkdownContent(markdown = text, baseUrl = null, displayName = displayName)
+            } catch (e: Exception) {
+                FetchResult.Error("Falha ao ler arquivo .md: ${e.message ?: "erro desconhecido"}")
+            }
+        }
+
+    private suspend fun importMarkdownContent(
+        markdown: String,
+        baseUrl: String?,
+        displayName: String
+    ): FetchResult<MarkdownImportResult> {
+        val links = MarkdownPlaylistParser.extractPlaylistLinks(markdown, baseUrl)
+        if (links.isEmpty()) {
+            return FetchResult.Error(
+                "O arquivo \"$displayName\" não contém links .m3u ou .m3u8."
+            )
+        }
+
+        val summaries = mutableListOf<SyncSummary>()
+        val failures = mutableListOf<String>()
+        links.forEachIndexed { index, link ->
+            val sourceName = link.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: GitHubFetcher.fileNameFromUrl(link.url).ifBlank { "lista_${index + 1}.m3u" }
+            when (val result = importRemotePlaylist(name = sourceName, url = link.url, type = SourceType.DIRECT_URL)) {
+                is FetchResult.Success -> summaries.add(result.data)
+                is FetchResult.Error -> failures.add("$sourceName: ${result.message}")
+            }
+        }
+
+        if (summaries.isEmpty()) {
+            val details = failures.take(3).joinToString("\n")
+            return FetchResult.Error(
+                "Nenhuma das ${links.size} lista(s) do arquivo \"$displayName\" pôde ser importada." +
+                    if (details.isNotBlank()) "\n$details" else ""
+            )
+        }
+
+        val combined = SyncSummary(
+            sourceName = "$displayName (${summaries.size} ${if (summaries.size == 1) "lista" else "listas"})",
+            totalParsed = summaries.sumOf { it.totalParsed },
+            inserted = summaries.sumOf { it.inserted },
+            updated = summaries.sumOf { it.updated }
+        )
+        return FetchResult.Success(
+            MarkdownImportResult(
+                summary = combined,
+                playlistsFound = links.size,
+                playlistsImported = summaries.size,
+                failures = failures
+            )
+        )
+    }
+
     suspend fun syncSource(source: PlaylistSourceEntity): FetchResult<SyncSummary> {
         return when (source.type) {
             SourceType.LOCAL_FILE.name -> importLocalUri(Uri.parse(source.url), source.name)
@@ -345,7 +473,8 @@ class ChannelRepository(
             }
 
             totalParsed = M3uParser.parseStream(inputStream) { item ->
-                val groupName = item.groupTitle.ifBlank { "Sem categoria" }
+                val rawGroup = item.groupTitle.ifBlank { "Sem categoria" }
+                val groupName = GroupNameFormatter.leafName(rawGroup)
                 if (seenGroups.add(groupName)) {
                     pendingGroups.add(GroupEntity(originalName = groupName))
                 }

@@ -5,7 +5,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -82,17 +81,26 @@ fun DashboardScreen(
     var currentTime by remember { mutableStateOf(formatClock()) }
     var currentDate by remember { mutableStateOf(formatDate()) }
 
+    val numberFormat = remember { NumberFormat.getIntegerInstance(Locale("pt", "BR")) }
+    val hasChannels = state.totalActiveCount > 0 || state.hiddenCount > 0
+
+    // Mantém o foco inicial válido mesmo quando os canais terminam de carregar do banco
+    LaunchedEffect(hasChannels) {
+        repeat(5) {
+            if (runCatching { firstFocusRequester.requestFocus() }.isSuccess) {
+                return@LaunchedEffect
+            }
+            delay(60)
+        }
+    }
+
     LaunchedEffect(Unit) {
-        runCatching { firstFocusRequester.requestFocus() }
         while (true) {
             delay(30_000L)
             currentTime = formatClock()
             currentDate = formatDate()
         }
     }
-
-    val numberFormat = remember { NumberFormat.getIntegerInstance(Locale("pt", "BR")) }
-    val hasChannels = state.totalActiveCount > 0 || state.hiddenCount > 0
 
     BoxWithConstraints(
         modifier = Modifier
@@ -499,7 +507,6 @@ private fun HeroCategoryCard(
                 color = if (isFocused) Color.White else Color.Transparent,
                 shape = RoundedCornerShape(20.dp)
             )
-            .focusable()
             .clickable(onClick = onClick)
             .padding(20.dp)
     ) {

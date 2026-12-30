@@ -54,13 +54,52 @@ class SourcesViewModel(
     fun fetchFromInput() {
         val url = _uiState.value.urlInput.trim()
         if (url.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Informe uma URL do GitHub ou link direto .m3u/.m3u8.") }
+            _uiState.update { it.copy(errorMessage = "Informe uma URL do GitHub ou link direto .m3u/.m3u8/.md.") }
             return
         }
 
-        when (GitHubFetcher.classifyUrl(url)) {
-            SourceType.GITHUB_REPO -> listGitHubFiles(url)
-            SourceType.DIRECT_URL, SourceType.LOCAL_FILE -> importDirectUrl(url)
+        when {
+            GitHubFetcher.resolveGitHubRef(url) != null -> listGitHubFiles(url)
+            GitHubFetcher.isMarkdownUrl(url) -> importMarkdownFromUrl(url)
+            else -> importDirectUrl(url)
+        }
+    }
+
+    private fun importMarkdownFromUrl(url: String) {
+        viewModelScope.launch {
+            val displayName = GitHubFetcher.fileNameFromUrl(url).ifBlank { "arquivo.md" }
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    errorMessage = null,
+                    statusMessage = "Lendo $displayName e importando listas .m3u...",
+                    discoveredFiles = emptyList(),
+                    selectedPaths = emptySet()
+                )
+            }
+            when (val result = repository.importMarkdownRemote(url, displayName)) {
+                is FetchResult.Success -> {
+                    val r = result.data
+                    val s = r.summary
+                    val warning = if (r.failures.isNotEmpty()) {
+                        "\n${r.failures.size} lista(s) falharam: ${r.failures.take(2).joinToString(" | ")}"
+                    } else ""
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            statusMessage = "${r.playlistsImported}/${r.playlistsFound} listas importadas de ${s.sourceName}: " +
+                                "${s.totalParsed} canais (${s.inserted} novos, ${s.updated} atualizados).$warning",
+                            errorMessage = null,
+                            navigateToHomeEvent = s.totalParsed > 0
+                        )
+                    }
+                }
+                is FetchResult.Error -> {
+                    _uiState.update {
+                        it.copy(isLoading = false, statusMessage = null, errorMessage = result.message)
+                    }
+                }
+            }
         }
     }
 
@@ -139,6 +178,7 @@ class SourcesViewModel(
             var totalUpdated = 0
             var totalParsed = 0
             val errors = mutableListOf<String>()
+            val warnings = mutableListOf<String>()
 
             for (item in items) {
                 _uiState.update {
@@ -147,18 +187,35 @@ class SourcesViewModel(
                         statusMessage = "Baixando e processando ${item.name}..."
                     )
                 }
-                when (val result = repository.importRemotePlaylist(
-                    name = item.name,
-                    url = item.downloadUrl,
-                    type = SourceType.GITHUB_REPO
-                )) {
-                    is FetchResult.Success -> {
-                        totalInserted += result.data.inserted
-                        totalUpdated += result.data.updated
-                        totalParsed += result.data.totalParsed
+                if (GitHubFetcher.isMarkdownFile(item.name)) {
+                    when (val result = repository.importMarkdownRemote(item.downloadUrl, item.name)) {
+                        is FetchResult.Success -> {
+                            val r = result.data
+                            totalInserted += r.summary.inserted
+                            totalUpdated += r.summary.updated
+                            totalParsed += r.summary.totalParsed
+                            if (r.failures.isNotEmpty()) {
+                                warnings.add("${item.name}: ${r.failures.size} lista(s) falharam")
+                            }
+                        }
+                        is FetchResult.Error -> {
+                            errors.add("${item.name}: ${result.message}")
+                        }
                     }
-                    is FetchResult.Error -> {
-                        errors.add("${item.name}: ${result.message}")
+                } else {
+                    when (val result = repository.importRemotePlaylist(
+                        name = item.name,
+                        url = item.downloadUrl,
+                        type = SourceType.GITHUB_REPO
+                    )) {
+                        is FetchResult.Success -> {
+                            totalInserted += result.data.inserted
+                            totalUpdated += result.data.updated
+                            totalParsed += result.data.totalParsed
+                        }
+                        is FetchResult.Error -> {
+                            errors.add("${item.name}: ${result.message}")
+                        }
                     }
                 }
             }
@@ -168,7 +225,8 @@ class SourcesViewModel(
                     isLoading = false,
                     importingFile = null,
                     statusMessage = if (totalParsed > 0) {
-                        "Importado: $totalParsed canais ($totalInserted novos, $totalUpdated atualizados)."
+                        "Importado: $totalParsed canais ($totalInserted novos, $totalUpdated atualizados)." +
+                            if (warnings.isNotEmpty()) " Obs.: ${warnings.joinToString("; ")}" else ""
                     } else null,
                     errorMessage = errors.takeIf { list -> list.isNotEmpty() }?.joinToString("\n"),
                     navigateToHomeEvent = totalParsed > 0 && errors.isEmpty()
@@ -215,6 +273,31 @@ class SourcesViewModel(
         viewModelScope.launch {
             _uiState.update {
                 it.copy(isLoading = true, errorMessage = null, statusMessage = "Lendo $displayName...")
+            }
+            if (GitHubFetcher.isMarkdownFile(displayName)) {
+                when (val result = repository.importMarkdownLocal(uri, displayName)) {
+                    is FetchResult.Success -> {
+                        val r = result.data
+                        val s = r.summary
+                        val warning = if (r.failures.isNotEmpty()) {
+                            "\n${r.failures.size} lista(s) falharam: ${r.failures.take(2).joinToString(" | ")}"
+                        } else ""
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                statusMessage = "${r.playlistsImported}/${r.playlistsFound} listas importadas de ${s.sourceName}: " +
+                                    "${s.totalParsed} canais (${s.inserted} novos, ${s.updated} atualizados).$warning",
+                                navigateToHomeEvent = s.totalParsed > 0
+                            )
+                        }
+                    }
+                    is FetchResult.Error -> {
+                        _uiState.update {
+                            it.copy(isLoading = false, statusMessage = null, errorMessage = result.message)
+                        }
+                    }
+                }
+                return@launch
             }
             when (val result = repository.importLocalUri(uri, displayName)) {
                 is FetchResult.Success -> {

@@ -4,7 +4,6 @@ import android.content.Intent
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +14,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -43,8 +44,13 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +58,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.livreiptv.app.data.local.PlaylistSourceEntity
 import com.livreiptv.app.data.remote.GitHubFileItem
+import com.livreiptv.app.ui.components.tvFocusable
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -65,6 +73,20 @@ fun SourcesScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val savedSources by viewModel.savedSources.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val urlFocusRequester = remember { FocusRequester() }
+    var initialFocusDone by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        if (!initialFocusDone) {
+            repeat(5) {
+                if (runCatching { urlFocusRequester.requestFocus() }.isSuccess) {
+                    initialFocusDone = true
+                    return@LaunchedEffect
+                }
+                delay(60)
+            }
+        }
+    }
 
     LaunchedEffect(state.navigateToHomeEvent) {
         if (state.navigateToHomeEvent) {
@@ -100,7 +122,14 @@ fun SourcesScreen(
             TopAppBar(
                 title = { Text("Fontes e Sincronização") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.tvFocusable(
+                            shape = CircleShape,
+                            focusedBorderWidth = 2.dp,
+                            focusedScale = 1.05f
+                        )
+                    ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Voltar")
                     }
                 }
@@ -117,7 +146,7 @@ fun SourcesScreen(
             item {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Repositório do GitHub ou link direto (.m3u / .m3u8)",
+                    text = "Repositório do GitHub, link direto (.m3u / .m3u8) ou arquivo .md com várias listas",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -125,7 +154,9 @@ fun SourcesScreen(
                 OutlinedTextField(
                     value = state.urlInput,
                     onValueChange = viewModel::onUrlChanged,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(urlFocusRequester),
                     singleLine = true,
                     label = { Text("URL da fonte") },
                     placeholder = { Text("https://github.com/usuario/repo/tree/main") }
@@ -138,7 +169,13 @@ fun SourcesScreen(
                     Button(
                         onClick = viewModel::fetchFromInput,
                         enabled = !state.isLoading,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .tvFocusable(
+                                shape = RoundedCornerShape(20.dp),
+                                focusedBorderWidth = 2.dp,
+                                focusedScale = 1.02f
+                            )
                     ) {
                         Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
@@ -146,7 +183,12 @@ fun SourcesScreen(
                     }
                     OutlinedButton(
                         onClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
-                        enabled = !state.isLoading
+                        enabled = !state.isLoading,
+                        modifier = Modifier.tvFocusable(
+                            shape = RoundedCornerShape(20.dp),
+                            focusedBorderWidth = 2.dp,
+                            focusedScale = 1.02f
+                        )
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -229,7 +271,13 @@ fun SourcesScreen(
                     Button(
                         onClick = viewModel::importSelectedGitHubFiles,
                         enabled = !state.isLoading && state.selectedPaths.isNotEmpty(),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .tvFocusable(
+                                shape = RoundedCornerShape(20.dp),
+                                focusedBorderWidth = 2.dp,
+                                focusedScale = 1.01f
+                            )
                     ) {
                         Text("Importar selecionados (${state.selectedPaths.size})")
                     }
@@ -275,7 +323,18 @@ private fun GitHubFileRow(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onToggle),
+            .then(
+                if (enabled) {
+                    Modifier.tvFocusable(
+                        shape = RoundedCornerShape(12.dp),
+                        focusedBorderWidth = 2.dp,
+                        focusedScale = 1.01f,
+                        onClick = onToggle
+                    )
+                } else {
+                    Modifier
+                }
+            ),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Row(
@@ -286,7 +345,7 @@ private fun GitHubFileRow(
         ) {
             Checkbox(
                 checked = checked,
-                onCheckedChange = { if (enabled) onToggle() }
+                onCheckedChange = null
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -309,7 +368,15 @@ private fun GitHubFileRow(
                     strokeWidth = 2.dp
                 )
             } else {
-                TextButton(onClick = onImportSingle, enabled = enabled) {
+                TextButton(
+                    onClick = onImportSingle,
+                    enabled = enabled,
+                    modifier = Modifier.tvFocusable(
+                        shape = RoundedCornerShape(10.dp),
+                        focusedBorderWidth = 2.dp,
+                        focusedScale = 1.03f
+                    )
+                ) {
                     Text("Baixar")
                 }
             }
@@ -350,10 +417,26 @@ private fun SavedSourceCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            IconButton(onClick = onSync, enabled = enabled) {
+            IconButton(
+                onClick = onSync,
+                enabled = enabled,
+                modifier = Modifier.tvFocusable(
+                    shape = CircleShape,
+                    focusedBorderWidth = 2.dp,
+                    focusedScale = 1.05f
+                )
+            ) {
                 Icon(Icons.Default.Sync, contentDescription = "Sincronizar")
             }
-            IconButton(onClick = onRemove, enabled = enabled) {
+            IconButton(
+                onClick = onRemove,
+                enabled = enabled,
+                modifier = Modifier.tvFocusable(
+                    shape = CircleShape,
+                    focusedBorderWidth = 2.dp,
+                    focusedScale = 1.05f
+                )
+            ) {
                 Icon(
                     Icons.Default.DeleteOutline,
                     contentDescription = "Remover",

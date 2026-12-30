@@ -71,6 +71,23 @@ class GitHubFetcher(
             return GitHubRepoRef(owner, repo, branch = "main", path = "")
         }
 
+        fun isMarkdownFile(nameOrUrl: String): Boolean {
+            val clean = nameOrUrl.substringBefore('?').substringBefore('#').trim().lowercase()
+            return clean.endsWith(".md") || clean.endsWith(".markdown")
+        }
+
+        fun isMarkdownUrl(rawUrl: String): Boolean {
+            val path = safeUri(rawUrl)?.path ?: rawUrl.substringBefore('?').substringBefore('#')
+            return isMarkdownFile(path)
+        }
+
+        fun fileNameFromUrl(rawUrl: String): String {
+            val path = safeUri(rawUrl)?.path ?: rawUrl.substringBefore('?').substringBefore('#')
+            val segment = path.substringAfterLast('/').trim()
+            if (segment.isEmpty()) return ""
+            return runCatching { java.net.URLDecoder.decode(segment, "UTF-8") }.getOrDefault(segment)
+        }
+
         fun normalizeDirectUrl(rawUrl: String): String {
             val trimmed = rawUrl.trim()
             val uri = safeUri(trimmed) ?: return trimmed
@@ -126,7 +143,7 @@ class GitHubFetcher(
                     val items = parseContentsJson(bodyText)
                     if (items.isEmpty()) {
                         return@withContext FetchResult.Error(
-                            "Nenhum arquivo .m3u ou .m3u8 encontrado nesta pasta do repositório."
+                            "Nenhum arquivo .m3u, .m3u8 ou .md encontrado nesta pasta do repositório."
                         )
                     }
                     FetchResult.Success(items.sortedBy { it.name.lowercase() })
@@ -238,7 +255,8 @@ class GitHubFetcher(
         if (obj.optString("type") != "file") return null
         val name = obj.optString("name")
         val lower = name.lowercase()
-        if (!lower.endsWith(".m3u") && !lower.endsWith(".m3u8")) return null
+        val isPlaylist = lower.endsWith(".m3u") || lower.endsWith(".m3u8")
+        if (!isPlaylist && !isMarkdownFile(lower)) return null
 
         val downloadUrl = obj.optString("download_url")
         if (downloadUrl.isBlank()) return null

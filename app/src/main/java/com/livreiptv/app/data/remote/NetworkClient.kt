@@ -33,11 +33,15 @@ object NetworkClient {
             .followRedirects(true)
             .followSslRedirects(true)
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
-                    .header("User-Agent", PLAYER_USER_AGENT)
-                    .header("Accept", "*/*")
-                    .build()
-                chain.proceed(request)
+                val original = chain.request()
+                val builder = original.newBuilder()
+                if (original.header("User-Agent") == null) {
+                    builder.header("User-Agent", PLAYER_USER_AGENT)
+                }
+                if (original.header("Accept") == null) {
+                    builder.header("Accept", "*/*")
+                }
+                chain.proceed(builder.build())
             }
             .build()
     }

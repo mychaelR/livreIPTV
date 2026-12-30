@@ -8,10 +8,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.livreiptv.app.ui.player.PlaybackCandidate
 import com.livreiptv.app.ui.player.PlayerScreen
 import com.livreiptv.app.ui.screens.dashboard.DashboardScreen
 import com.livreiptv.app.ui.screens.hidden.HiddenScreen
@@ -48,6 +50,7 @@ class MainActivity : ComponentActivity() {
                 var playingChannelId by rememberSaveable { mutableLongStateOf(-1L) }
                 var playingChannelName by rememberSaveable { mutableStateOf("") }
                 var playingStreamUrl by rememberSaveable { mutableStateOf("") }
+                var playingCandidates by remember { mutableStateOf<List<PlaybackCandidate>>(emptyList()) }
                 val scope = rememberCoroutineScope()
 
                 // Suporte ao botão "Voltar" do controle remoto / Android
@@ -64,24 +67,24 @@ class MainActivity : ComponentActivity() {
                         PlayerScreen(
                             channelName = playingChannelName,
                             streamUrl = playingStreamUrl,
+                            candidates = playingCandidates,
                             onBack = { currentScreen = AppScreen.BROWSE },
-                            onMarkOffline = if (playingChannelId > 0L) {
-                                {
-                                    val idToMark = playingChannelId
-                                    scope.launch {
-                                        repository.markChannelOffline(idToMark)
-                                    }
-                                    currentScreen = AppScreen.BROWSE
+                            onMarkOffline = { id ->
+                                scope.launch {
+                                    repository.markChannelOffline(id)
                                 }
-                            } else null,
-                            onAutoMarkOffline = if (playingChannelId > 0L) {
-                                {
-                                    val idToMark = playingChannelId
-                                    scope.launch {
-                                        repository.markChannelOffline(idToMark)
-                                    }
+                                currentScreen = AppScreen.BROWSE
+                            },
+                            onAutoMarkOffline = { id ->
+                                scope.launch {
+                                    repository.markChannelOffline(id)
                                 }
-                            } else null
+                            },
+                            onMarkOnline = { id ->
+                                scope.launch {
+                                    repository.markChannelOnline(id)
+                                }
+                            }
                         )
                     }
 
@@ -131,7 +134,27 @@ class MainActivity : ComponentActivity() {
                                 playingChannelId = channel.id
                                 playingChannelName = channel.displayName
                                 playingStreamUrl = channel.streamUrl
+                                playingCandidates = listOf(
+                                    PlaybackCandidate(
+                                        channelId = channel.id,
+                                        channelName = channel.displayName,
+                                        streamUrl = channel.streamUrl
+                                    )
+                                )
                                 currentScreen = AppScreen.PLAYER
+                                // Carrega alternativas em outras listas para fallback automático
+                                scope.launch {
+                                    val loaded = homeViewModel.getPlaybackCandidates(channel.id)
+                                    if (playingChannelId == channel.id && loaded.isNotEmpty()) {
+                                        playingCandidates = loaded.map {
+                                            PlaybackCandidate(
+                                                channelId = it.id,
+                                                channelName = it.displayName,
+                                                streamUrl = it.streamUrl
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         )
                     }

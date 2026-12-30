@@ -4,7 +4,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,6 +21,10 @@ import androidx.compose.ui.unit.dp
 /**
  * Modificador reutilizável para navegação com controle remoto (D-pad / TV Stick / TV Box).
  * Aplica escala suave + borda branca destacada quando o elemento recebe foco.
+ *
+ * Importante: NÃO adiciona um segundo nó focável quando [onClick] é nulo (ex.: botões
+ * Material que já possuem clique/foco próprios). Quando [onClick] é informado, usa
+ * apenas o `clickable` (que já é focável e responde ao OK do controle em um único toque).
  */
 fun Modifier.tvFocusable(
     shape: Shape = RoundedCornerShape(16.dp),
@@ -49,6 +52,5 @@ fun Modifier.tvFocusable(
             color = if (isFocused) focusedBorderColor else Color.Transparent,
             shape = shape
         )
-        .focusable()
         .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
 }

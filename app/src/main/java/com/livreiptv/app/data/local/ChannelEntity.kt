@@ -3,6 +3,7 @@ package com.livreiptv.app.data.local
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.livreiptv.app.data.parser.GroupNameFormatter
 
 object HealthStatus {
     const val UNKNOWN = 0
@@ -25,6 +26,8 @@ object ChannelContentType {
         Index(value = ["isFavorite"]),
         Index(value = ["isHidden"]),
         Index(value = ["healthStatus"]),
+        Index(value = ["lastCheckedAt"]),
+        Index(value = ["contentType", "normalizedBaseName"]),
         Index(value = ["originalGroup", "normalizedBaseName", "qualityRank"])
     ]
 )
@@ -56,5 +59,5 @@ data class ChannelEntity(
         get() = customName?.takeIf { it.isNotBlank() } ?: originalName
 
     val displayGroup: String
-        get() = customGroup?.takeIf { it.isNotBlank() } ?: originalGroup
+        get() = customGroup?.takeIf { it.isNotBlank() } ?: GroupNameFormatter.leafName(originalGroup)
 }

@@ -3,7 +3,6 @@ package com.livreiptv.app.ui.player
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.pm.ActivityInfo
 import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -22,7 +21,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -33,10 +31,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,33 +66,58 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.livreiptv.app.data.remote.NetworkClient
 
+data class PlaybackCandidate(
+    val channelId: Long,
+    val channelName: String,
+    val streamUrl: String
+)
+
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(
     channelName: String,
     streamUrl: String,
+    candidates: List<PlaybackCandidate> = emptyList(),
     onBack: () -> Unit,
-    onMarkOffline: (() -> Unit)? = null,
-    onAutoMarkOffline: (() -> Unit)? = null
+    onMarkOffline: ((Long) -> Unit)? = null,
+    onAutoMarkOffline: ((Long) -> Unit)? = null,
+    onMarkOnline: ((Long) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val activity = remember(context) { context.findActivity() }
 
+    // Lista efetiva: canal clicado primeiro + alternativas de outras listas.
+    val effectiveCandidates = remember(candidates, channelName, streamUrl) {
+        if (candidates.isNotEmpty()) {
+            candidates
+        } else {
+            listOf(PlaybackCandidate(channelId = 0L, channelName = channelName, streamUrl = streamUrl))
+        }
+    }
+
+    var candidateIndex by remember { mutableIntStateOf(0) }
     var isBuffering by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var isLandscape by remember { mutableStateOf(false) }
     // 0 = VLC UA, 1 = Browser UA (fallback automático se servidor retornar 403/406)
-    var userAgentAttempt by remember(streamUrl) { mutableIntStateOf(0) }
+    var userAgentAttempt by remember { mutableIntStateOf(0) }
 
+    val safeIndex = candidateIndex.coerceIn(0, effectiveCandidates.lastIndex)
+    val activeCandidate = effectiveCandidates[safeIndex]
     val currentUserAgent = if (userAgentAttempt == 0) {
         NetworkClient.PLAYER_USER_AGENT
     } else {
         NetworkClient.BROWSER_USER_AGENT
     }
 
-    val exoPlayer = remember(streamUrl, currentUserAgent) {
+    // Mantém os callbacks/lista sempre atuais dentro do listener do player
+    val latestCandidates by rememberUpdatedState(effectiveCandidates)
+    val latestOnAutoMarkOffline by rememberUpdatedState(onAutoMarkOffline)
+    val latestOnMarkOnline by rememberUpdatedState(onMarkOnline)
+    val latestCandidateName by rememberUpdatedState(channelName)
+
+    val exoPlayer = remember(activeCandidate.channelId, activeCandidate.streamUrl, currentUserAgent) {
         val dataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(currentUserAgent)
             .setDefaultRequestProperties(
@@ -109,13 +134,14 @@ fun PlayerScreen(
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
-                setMediaItem(MediaItem.fromUri(streamUrl))
+                setMediaItem(MediaItem.fromUri(activeCandidate.streamUrl))
                 playWhenReady = true
                 prepare()
             }
     }
 
-    // Imersivo + manter tela ligada enquanto o player estiver aberto
+    // Imersivo + manter tela ligada enquanto o player estiver aberto.
+    // O app é sempre landscape (definido no Manifest), então nunca alteramos a orientação aqui.
     DisposableEffect(activity, view) {
         val window = activity?.window
         val insetsController = window?.let { WindowCompat.getInsetsController(it, view) }
@@ -127,17 +153,35 @@ fun PlayerScreen(
         onDispose {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    // Se as alternativas chegarem depois que o link principal já falhou, tenta automaticamente
+    LaunchedEffect(effectiveCandidates.size) {
+        if (effectiveCandidates.size > 1 && errorMessage != null && userAgentAttempt == 0) {
+            val nextIndex = safeIndex + 1
+            if (nextIndex < effectiveCandidates.size) {
+                isBuffering = true
+                errorMessage = null
+                candidateIndex = nextIndex
+            }
         }
     }
 
     // Listener de estado e erros + lifecycle
     DisposableEffect(exoPlayer, lifecycleOwner) {
+        val currentCandidate = activeCandidate
+        val currentIndex = safeIndex
+        val currentAttempt = userAgentAttempt
+
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     errorMessage = null
+                    if (currentCandidate.channelId > 0L) {
+                        latestOnMarkOnline?.invoke(currentCandidate.channelId)
+                    }
                 }
             }
 
@@ -145,18 +189,34 @@ fun PlayerScreen(
                 val httpCode = findHttpStatusCode(error)
 
                 // Se servidor bloqueou o User-Agent (403/406), tenta automaticamente com UA de navegador
-                if (userAgentAttempt == 0 && (httpCode == 403 || httpCode == 406)) {
+                if (currentAttempt == 0 && (httpCode == 403 || httpCode == 406)) {
                     isBuffering = true
                     errorMessage = null
                     userAgentAttempt = 1
                     return
                 }
 
-                isBuffering = false
-                // Se o link realmente saiu do ar (404/410), marca automaticamente como offline no banco
-                if (httpCode == 404 || httpCode == 410) {
-                    onAutoMarkOffline?.invoke()
+                // Se o link atual saiu do ar (404/410), marca este candidato como offline
+                val markedDeadLink = httpCode == 404 || httpCode == 410
+                if (markedDeadLink && currentCandidate.channelId > 0L) {
+                    latestOnAutoMarkOffline?.invoke(currentCandidate.channelId)
                 }
+
+                // Fallback automático: tenta o mesmo canal em outra lista antes de mostrar erro
+                val nextIndex = currentIndex + 1
+                if (nextIndex < latestCandidates.size) {
+                    // Se já existe outra fonte funcionando, este link problemático pode ser marcado offline
+                    if (!markedDeadLink && currentCandidate.channelId > 0L) {
+                        latestOnAutoMarkOffline?.invoke(currentCandidate.channelId)
+                    }
+                    isBuffering = true
+                    errorMessage = null
+                    userAgentAttempt = 0
+                    candidateIndex = nextIndex
+                    return
+                }
+
+                isBuffering = false
                 errorMessage = formatPlaybackError(error, httpCode)
             }
         }
@@ -177,6 +237,13 @@ fun PlayerScreen(
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
+    }
+
+    val currentDisplayName = activeCandidate.channelName.ifBlank { latestCandidateName }
+    val titleText = if (safeIndex > 0) {
+        "$currentDisplayName • alternativa ${safeIndex + 1}/${effectiveCandidates.size}"
+    } else {
+        currentDisplayName
     }
 
     Box(
@@ -204,7 +271,7 @@ fun PlayerScreen(
             }
         )
 
-        // Barra superior com voltar, título e botão de rotação
+        // Barra superior com voltar e título (app sempre landscape)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -225,7 +292,7 @@ fun PlayerScreen(
                 )
             }
             Text(
-                text = channelName,
+                text = titleText,
                 color = Color.White,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
@@ -233,22 +300,6 @@ fun PlayerScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(
-                onClick = {
-                    isLandscape = !isLandscape
-                    activity?.requestedOrientation = if (isLandscape) {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    }
-                }
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ScreenRotation,
-                    contentDescription = "Alternar orientação",
-                    tint = Color.White
-                )
-            }
         }
 
         // Buffering indicator
@@ -301,9 +352,13 @@ fun PlayerScreen(
                             onClick = {
                                 errorMessage = null
                                 isBuffering = true
-                                userAgentAttempt = 0
-                                exoPlayer.prepare()
-                                exoPlayer.play()
+                                if (candidateIndex != 0 || userAgentAttempt != 0) {
+                                    candidateIndex = 0
+                                    userAgentAttempt = 0
+                                } else {
+                                    exoPlayer.prepare()
+                                    exoPlayer.play()
+                                }
                             }
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -313,7 +368,12 @@ fun PlayerScreen(
                     }
                     if (onMarkOffline != null) {
                         Spacer(Modifier.height(10.dp))
-                        TextButton(onClick = onMarkOffline) {
+                        TextButton(
+                            onClick = {
+                                val id = activeCandidate.channelId
+                                if (id > 0L) onMarkOffline(id) else onBack()
+                            }
+                        ) {
                             Text(
                                 text = "Marcar como offline e voltar",
                                 color = Color(0xFF94A3B8)
