@@ -1,0 +1,199 @@
+package com.livreiptv.app.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+data class HomeCounts(
+    val liveCount: Int = 0,
+    val moviesCount: Int = 0,
+    val seriesCount: Int = 0,
+    val favoritesCount: Int = 0,
+    val totalNotHidden: Int = 0,
+    val offlineCount: Int = 0,
+    val hiddenChannelsCount: Int = 0
+)
+
+@Dao
+interface ChannelDao {
+    /**
+     * Contagens agregadas direto no SQLite — funciona em milissegundos mesmo com 300k+ canais.
+     */
+    @Query(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 0 THEN 1 ELSE 0 END), 0) AS liveCount,
+            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 1 THEN 1 ELSE 0 END), 0) AS moviesCount,
+            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.contentType = 2 THEN 1 ELSE 0 END), 0) AS seriesCount,
+            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND (:showOffline = 1 OR c.healthStatus != 2) AND c.isFavorite = 1 THEN 1 ELSE 0 END), 0) AS favoritesCount,
+            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) THEN 1 ELSE 0 END), 0) AS totalNotHidden,
+            COALESCE(SUM(CASE WHEN c.isHidden = 0 AND (g.isHidden IS NULL OR g.isHidden = 0) AND c.healthStatus = 2 THEN 1 ELSE 0 END), 0) AS offlineCount,
+            COALESCE(SUM(CASE WHEN c.isHidden = 1 THEN 1 ELSE 0 END), 0) AS hiddenChannelsCount
+        FROM channels c
+        LEFT JOIN groups g ON g.originalName = c.originalGroup
+        """
+    )
+    fun observeCounts(showOffline: Boolean): Flow<HomeCounts>
+
+    /**
+     * Query paginada e filtrada direto no SQLite (evita estourar CursorWindow de 2 MB!).
+     */
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        LEFT JOIN groups g ON g.originalName = c.originalGroup
+        WHERE c.isHidden = 0
+          AND (g.isHidden IS NULL OR g.isHidden = 0)
+          AND (
+              (:onlyOnline = 1 AND c.healthStatus = 1)
+              OR (:onlyOnline = 0 AND (:showOffline = 1 OR c.healthStatus != 2))
+          )
+          AND (
+              (:isFavorites = 1 AND c.isFavorite = 1)
+              OR (:isFavorites = 0 AND c.contentType = :contentType)
+          )
+          AND (:groupFilter IS NULL OR c.originalGroup = :groupFilter)
+          AND (
+              :searchQuery = ''
+              OR c.originalName LIKE '%' || :searchQuery || '%'
+              OR c.customName LIKE '%' || :searchQuery || '%'
+              OR c.originalGroup LIKE '%' || :searchQuery || '%'
+              OR g.customName LIKE '%' || :searchQuery || '%'
+          )
+          AND (
+              :deduplicate = 0
+              OR c.normalizedBaseName = ''
+              OR NOT EXISTS (
+                  SELECT 1 FROM channels c2
+                  WHERE c2.originalGroup = c.originalGroup
+                    AND c2.normalizedBaseName = c.normalizedBaseName
+                    AND c2.isHidden = 0
+                    AND (:onlyOnline = 0 OR c2.healthStatus = 1)
+                    AND (:showOffline = 1 OR c2.healthStatus != 2)
+                    AND (
+                        c2.qualityRank > c.qualityRank
+                        OR (c2.qualityRank = c.qualityRank AND c2.id < c.id)
+                    )
+              )
+          )
+        ORDER BY COALESCE(NULLIF(c.customName, ''), c.originalName) COLLATE NOCASE ASC
+        LIMIT :limit
+        """
+    )
+    fun observeFiltered(
+        isFavorites: Boolean,
+        contentType: Int,
+        groupFilter: String?,
+        searchQuery: String,
+        showOffline: Boolean,
+        onlyOnline: Boolean,
+        deduplicate: Boolean,
+        limit: Int
+    ): Flow<List<ChannelEntity>>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        LEFT JOIN groups g ON g.originalName = c.originalGroup
+        WHERE c.isHidden = 0
+          AND (g.isHidden IS NULL OR g.isHidden = 0)
+          AND c.healthStatus = 0
+          AND (
+              (:isFavorites = 1 AND c.isFavorite = 1)
+              OR (:isFavorites = 0 AND c.contentType = :contentType)
+          )
+          AND (:groupFilter IS NULL OR c.originalGroup = :groupFilter)
+        ORDER BY c.isFavorite DESC, c.qualityRank DESC, c.id ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun getUncheckedForSection(
+        isFavorites: Boolean,
+        contentType: Int,
+        groupFilter: String?,
+        limit: Int
+    ): List<ChannelEntity>
+
+    @Query(
+        """
+        SELECT g.* FROM groups g
+        WHERE g.isHidden = 0
+          AND EXISTS (
+              SELECT 1 FROM channels c
+              WHERE c.originalGroup = g.originalName
+                AND c.isHidden = 0
+                AND (:showOffline = 1 OR c.healthStatus != 2)
+                AND (
+                    (:isFavorites = 1 AND c.isFavorite = 1)
+                    OR (:isFavorites = 0 AND c.contentType = :contentType)
+                )
+          )
+        ORDER BY COALESCE(NULLIF(g.customName, ''), g.originalName) COLLATE NOCASE ASC
+        LIMIT 200
+        """
+    )
+    fun observeGroupsForSection(
+        isFavorites: Boolean,
+        contentType: Int,
+        showOffline: Boolean
+    ): Flow<List<GroupEntity>>
+
+    @Query("SELECT * FROM channels WHERE isHidden = 1 ORDER BY COALESCE(NULLIF(customName, ''), originalName) COLLATE NOCASE ASC LIMIT 200")
+    fun observeHidden(): Flow<List<ChannelEntity>>
+
+    @Query("SELECT * FROM channels WHERE isHidden = 0 ORDER BY isFavorite DESC, id ASC LIMIT :limit")
+    suspend fun getTopForHealthCheck(limit: Int): List<ChannelEntity>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        LEFT JOIN groups g ON g.originalName = c.originalGroup
+        WHERE c.isHidden = 0
+          AND (g.isHidden IS NULL OR g.isHidden = 0)
+          AND c.healthStatus != 2
+          AND (:favoritesOnly = 0 OR c.isFavorite = 1)
+        ORDER BY c.id ASC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getExportBatch(favoritesOnly: Boolean, limit: Int, offset: Int): List<ChannelEntity>
+
+    @Query("SELECT stableKey FROM channels WHERE sourceId = :sourceId")
+    suspend fun getKeysBySource(sourceId: Long): List<String>
+
+    @Query("SELECT * FROM channels WHERE sourceId = :sourceId")
+    suspend fun getBySource(sourceId: Long): List<ChannelEntity>
+
+    @Query("SELECT COUNT(*) FROM channels WHERE sourceId = :sourceId")
+    suspend fun countBySource(sourceId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM channels")
+    suspend fun countAll(): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAll(channels: List<ChannelEntity>)
+
+    @Update
+    suspend fun updateAll(channels: List<ChannelEntity>)
+
+    @Query("UPDATE channels SET isFavorite = :favorite WHERE id = :id")
+    suspend fun setFavorite(id: Long, favorite: Boolean)
+
+    @Query("UPDATE channels SET isHidden = :hidden WHERE id = :id")
+    suspend fun setHidden(id: Long, hidden: Boolean)
+
+    @Query("UPDATE channels SET customName = :customName WHERE id = :id")
+    suspend fun rename(id: Long, customName: String?)
+
+    @Query("UPDATE channels SET healthStatus = :status, lastCheckedAt = :checkedAt WHERE id = :id")
+    suspend fun updateHealth(id: Long, status: Int, checkedAt: Long)
+
+    @Query("UPDATE channels SET healthStatus = :status, lastCheckedAt = :checkedAt WHERE id IN (:ids)")
+    suspend fun updateHealthBatch(ids: List<Long>, status: Int, checkedAt: Long)
+
+    @Query("DELETE FROM channels WHERE sourceId = :sourceId")
+    suspend fun deleteBySource(sourceId: Long)
+}
