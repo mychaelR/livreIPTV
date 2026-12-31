@@ -26,8 +26,8 @@ android {
         // Android 5.0+ (API 21): cobre TV boxes antigas (MXQ Pro, Android 5/6/7/9) e aparelhos atuais.
         minSdk = 21
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
 
         vectorDrawables {
             useSupportLibrary = true

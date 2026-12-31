@@ -3,6 +3,7 @@ package com.livreiptv.app.ui.player
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -65,6 +66,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.livreiptv.app.data.remote.NetworkClient
+import kotlinx.coroutines.delay
+
+private const val INITIAL_BUFFER_TIMEOUT_MS = 15_000L
+private const val STALL_TIMEOUT_MS = 8_000L
+private const val STALL_REPORT_THRESHOLD_MS = 2_000L
+private const val MAX_STALLS_BEFORE_SWITCH = 2
 
 data class PlaybackCandidate(
     val channelId: Long,
@@ -80,8 +87,9 @@ fun PlayerScreen(
     candidates: List<PlaybackCandidate> = emptyList(),
     onBack: () -> Unit,
     onMarkOffline: ((Long) -> Unit)? = null,
-    onAutoMarkOffline: ((Long) -> Unit)? = null,
-    onMarkOnline: ((Long) -> Unit)? = null
+    onPlaybackSuccess: ((Long, Int) -> Unit)? = null,
+    onPlaybackFailure: ((Long, Boolean) -> Unit)? = null,
+    onPlaybackStall: ((Long) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -102,6 +110,7 @@ fun PlayerScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     // 0 = VLC UA, 1 = Browser UA (fallback automático se servidor retornar 403/406)
     var userAgentAttempt by remember { mutableIntStateOf(0) }
+    var retryNonce by remember { mutableIntStateOf(0) }
 
     val safeIndex = candidateIndex.coerceIn(0, effectiveCandidates.lastIndex)
     val activeCandidate = effectiveCandidates[safeIndex]
@@ -110,14 +119,26 @@ fun PlayerScreen(
     } else {
         NetworkClient.BROWSER_USER_AGENT
     }
+    var playbackStarted by remember(
+        activeCandidate.channelId,
+        activeCandidate.streamUrl,
+        currentUserAgent,
+        retryNonce
+    ) { mutableStateOf(false) }
 
     // Mantém os callbacks/lista sempre atuais dentro do listener do player
     val latestCandidates by rememberUpdatedState(effectiveCandidates)
-    val latestOnAutoMarkOffline by rememberUpdatedState(onAutoMarkOffline)
-    val latestOnMarkOnline by rememberUpdatedState(onMarkOnline)
+    val latestOnPlaybackSuccess by rememberUpdatedState(onPlaybackSuccess)
+    val latestOnPlaybackFailure by rememberUpdatedState(onPlaybackFailure)
+    val latestOnPlaybackStall by rememberUpdatedState(onPlaybackStall)
     val latestCandidateName by rememberUpdatedState(channelName)
 
-    val exoPlayer = remember(activeCandidate.channelId, activeCandidate.streamUrl, currentUserAgent) {
+    val exoPlayer = remember(
+        activeCandidate.channelId,
+        activeCandidate.streamUrl,
+        currentUserAgent,
+        retryNonce
+    ) {
         val dataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(currentUserAgent)
             .setDefaultRequestProperties(
@@ -168,24 +189,101 @@ fun PlayerScreen(
         }
     }
 
-    // Listener de estado e erros + lifecycle
+    // Timeout inteligente: se demorar muito para carregar, ou travar depois de iniciado,
+    // troca automaticamente para a proxima fonte do mesmo canal em vez de ficar recarregando.
+    LaunchedEffect(
+        isBuffering,
+        playbackStarted,
+        errorMessage,
+        activeCandidate.channelId,
+        activeCandidate.streamUrl,
+        currentUserAgent,
+        retryNonce,
+        effectiveCandidates.size
+    ) {
+        if (!isBuffering || errorMessage != null) return@LaunchedEffect
+        if (safeIndex + 1 >= latestCandidates.size) return@LaunchedEffect
+        delay(if (playbackStarted) STALL_TIMEOUT_MS else INITIAL_BUFFER_TIMEOUT_MS)
+        if (!isBuffering || errorMessage != null) return@LaunchedEffect
+        if (safeIndex + 1 >= latestCandidates.size) return@LaunchedEffect
+
+        val id = activeCandidate.channelId
+        if (id > 0L) {
+            if (playbackStarted) {
+                latestOnPlaybackStall?.invoke(id)
+            } else {
+                latestOnPlaybackFailure?.invoke(id, false)
+            }
+        }
+        isBuffering = true
+        errorMessage = null
+        userAgentAttempt = 0
+        candidateIndex = safeIndex + 1
+    }
+
+    // Listener de estado, telemetria de reproducao e erros + lifecycle
     DisposableEffect(exoPlayer, lifecycleOwner) {
         val currentCandidate = activeCandidate
         val currentIndex = safeIndex
         val currentAttempt = userAgentAttempt
+        val startedAtMs = SystemClock.elapsedRealtime()
+        var successRecorded = false
+        var errorHandled = false
+        var bufferingStartedAtMs = 0L
+        var stallCount = 0
 
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
-                if (playbackState == Player.STATE_READY) {
-                    errorMessage = null
-                    if (currentCandidate.channelId > 0L) {
-                        latestOnMarkOnline?.invoke(currentCandidate.channelId)
+                when (playbackState) {
+                    Player.STATE_READY -> {
+                        errorMessage = null
+                        val wasFirstReady = !playbackStarted
+                        playbackStarted = true
+                        if (!successRecorded) {
+                            successRecorded = true
+                            val startupMs = (SystemClock.elapsedRealtime() - startedAtMs)
+                                .coerceAtLeast(0L)
+                                .toInt()
+                            if (currentCandidate.channelId > 0L) {
+                                latestOnPlaybackSuccess?.invoke(
+                                    currentCandidate.channelId,
+                                    if (wasFirstReady) startupMs else 0
+                                )
+                            }
+                        } else if (bufferingStartedAtMs > 0L) {
+                            val stalledFor = SystemClock.elapsedRealtime() - bufferingStartedAtMs
+                            bufferingStartedAtMs = 0L
+                            if (stalledFor >= STALL_REPORT_THRESHOLD_MS) {
+                                if (currentCandidate.channelId > 0L) {
+                                    latestOnPlaybackStall?.invoke(currentCandidate.channelId)
+                                }
+                                stallCount++
+                                val nextIndex = currentIndex + 1
+                                if (stallCount >= MAX_STALLS_BEFORE_SWITCH &&
+                                    nextIndex < latestCandidates.size
+                                ) {
+                                    isBuffering = true
+                                    errorMessage = null
+                                    userAgentAttempt = 0
+                                    candidateIndex = nextIndex
+                                    return@onPlaybackStateChanged
+                                }
+                            }
+                        }
                     }
+                    Player.STATE_BUFFERING -> {
+                        if (successRecorded && bufferingStartedAtMs == 0L) {
+                            bufferingStartedAtMs = SystemClock.elapsedRealtime()
+                        }
+                    }
+                    else -> Unit
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (errorHandled) return
+                errorHandled = true
                 val httpCode = findHttpStatusCode(error)
 
                 // Se servidor bloqueou o User-Agent (403/406), tenta automaticamente com UA de navegador
@@ -196,19 +294,19 @@ fun PlayerScreen(
                     return
                 }
 
-                // Se o link atual saiu do ar (404/410), marca este candidato como offline
-                val markedDeadLink = httpCode == 404 || httpCode == 410
-                if (markedDeadLink && currentCandidate.channelId > 0L) {
-                    latestOnAutoMarkOffline?.invoke(currentCandidate.channelId)
+                val nextIndex = currentIndex + 1
+                val hasNext = nextIndex < latestCandidates.size
+                val markOffline = when {
+                    httpCode == 404 || httpCode == 410 -> true
+                    hasNext && httpCode != null && httpCode != 429 -> true
+                    else -> false
+                }
+                if (currentCandidate.channelId > 0L) {
+                    latestOnPlaybackFailure?.invoke(currentCandidate.channelId, markOffline)
                 }
 
-                // Fallback automático: tenta o mesmo canal em outra lista antes de mostrar erro
-                val nextIndex = currentIndex + 1
-                if (nextIndex < latestCandidates.size) {
-                    // Se já existe outra fonte funcionando, este link problemático pode ser marcado offline
-                    if (!markedDeadLink && currentCandidate.channelId > 0L) {
-                        latestOnAutoMarkOffline?.invoke(currentCandidate.channelId)
-                    }
+                // Fallback automatico: tenta o mesmo canal em outra lista antes de mostrar erro
+                if (hasNext) {
                     isBuffering = true
                     errorMessage = null
                     userAgentAttempt = 0
@@ -352,13 +450,10 @@ fun PlayerScreen(
                             onClick = {
                                 errorMessage = null
                                 isBuffering = true
-                                if (candidateIndex != 0 || userAgentAttempt != 0) {
-                                    candidateIndex = 0
-                                    userAgentAttempt = 0
-                                } else {
-                                    exoPlayer.prepare()
-                                    exoPlayer.play()
-                                }
+                                playbackStarted = false
+                                candidateIndex = 0
+                                userAgentAttempt = 0
+                                retryNonce++
                             }
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))

@@ -33,7 +33,6 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -424,30 +423,6 @@ fun DashboardScreen(
                     }
                 }
 
-                if (healthProgress.isRunning) {
-                    Spacer(Modifier.height(14.dp))
-                    val ratio = if (healthProgress.total > 0) {
-                        healthProgress.checked.toFloat() / healthProgress.total.toFloat()
-                    } else 0f
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF131B2E))
-                            .padding(12.dp)
-                    ) {
-                        Text(
-                            text = "Verificando disponibilidade em background: ${healthProgress.checked}/${healthProgress.total} (✓ ${healthProgress.online} online · ✕ ${healthProgress.offline} offline)",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 12.sp
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        LinearProgressIndicator(
-                            progress = { ratio },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
             }
 
             Spacer(Modifier.height(18.dp))

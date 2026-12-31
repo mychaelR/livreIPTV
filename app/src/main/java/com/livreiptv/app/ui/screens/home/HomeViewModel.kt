@@ -75,9 +75,14 @@ class HomeViewModel(
 
     companion object {
         const val PAGE_SIZE = 100
-        const val AUTO_HEALTH_BATCH = 250
-        const val AUTO_STALE_AFTER_MS = 10 * 60 * 1000L
-        const val AUTO_POLL_INTERVAL_MS = 10_000L
+        // Verificacao automatica leve: lotes pequenos, pouca concorrencia e pausas
+        // para nao competir com o playback nem pesar em TV boxes/dispositivos fracos.
+        const val AUTO_HEALTH_BATCH = 100
+        const val AUTO_SCAN_CONCURRENCY = 4
+        const val AUTO_BATCH_PAUSE_MS = 1_500L
+        const val AUTO_STALE_AFTER_MS = 20 * 60 * 1000L
+        const val AUTO_POLL_INTERVAL_MS = 15_000L
+        const val MANUAL_SCAN_CONCURRENCY = 6
     }
 
     private val _selectedTab = MutableStateFlow(HomeTab.LIVE)
@@ -94,6 +99,11 @@ class HomeViewModel(
     private val _healthProgress = MutableStateFlow(HealthCheckProgress())
     val healthProgress: StateFlow<HealthCheckProgress> = _healthProgress.asStateFlow()
     private var healthCheckJob: Job? = null
+    private var autoHealthJob: Job? = null
+    @Volatile
+    private var appVisible: Boolean = true
+    @Volatile
+    private var playbackActive: Boolean = false
 
     private val baseFilterParams = combine(
         _selectedTab,
@@ -184,12 +194,26 @@ class HomeViewModel(
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HomeUiState())
 
+    /** Pausa a verificacao automatica quando o app sai para segundo plano. */
+    fun setAppVisible(visible: Boolean) {
+        appVisible = visible
+        if (!visible) autoHealthJob?.cancel()
+    }
+
+    /** Pausa a verificacao automatica enquanto o player esta aberto (prioridade total ao video). */
+    fun setPlaybackActive(active: Boolean) {
+        playbackActive = active
+        if (active) autoHealthJob?.cancel()
+    }
+
     init {
-        // Verificacao automatica em background: recheca canais nunca verificados
-        // e canais com verificacao antiga, inclusive os marcados offline (podem voltar).
+        // Verificacao automatica silenciosa em background: sem barra de progresso,
+        // em lotes pequenos e pausados, rechecando inclusive canais offline (podem voltar).
         viewModelScope.launch {
             while (isActive) {
-                if (!_healthProgress.value.isRunning && healthCheckJob?.isActive != true) {
+                if (appVisible && !playbackActive &&
+                    healthCheckJob?.isActive != true && autoHealthJob?.isActive != true
+                ) {
                     launchAutoHealthCheck()
                 }
                 delay(AUTO_POLL_INTERVAL_MS)
@@ -198,56 +222,23 @@ class HomeViewModel(
     }
 
     private fun launchAutoHealthCheck() {
-        healthCheckJob = viewModelScope.launch {
+        autoHealthJob = viewModelScope.launch {
             try {
-                val staleBefore = System.currentTimeMillis() - AUTO_STALE_AFTER_MS
-                val first = repository.getChannelsDueForHealthCheck(staleBefore, 1)
-                if (first.isEmpty()) return@launch
-                val totalDue = repository.countChannelsDueForHealthCheck(staleBefore).coerceAtLeast(1)
-                var baseChecked = 0
-                var baseOnline = 0
-                var baseOffline = 0
-
-                while (isActive) {
+                while (isActive && appVisible && !playbackActive) {
+                    val staleBefore = System.currentTimeMillis() - AUTO_STALE_AFTER_MS
                     val batch = repository.getChannelsDueForHealthCheck(staleBefore, AUTO_HEALTH_BATCH)
                     if (batch.isEmpty()) break
-                    var lastChecked = 0
-                    var lastOnline = 0
-                    var lastOffline = 0
-                    repository.runHealthCheck(batch) { p ->
-                        lastChecked = p.checked
-                        lastOnline = p.online
-                        lastOffline = p.offline
-                        _healthProgress.value = HealthCheckProgress(
-                            checked = baseChecked + p.checked,
-                            total = maxOf(totalDue, baseChecked + p.total),
-                            online = baseOnline + p.online,
-                            offline = baseOffline + p.offline,
-                            isRunning = true
-                        )
-                    }
-                    baseChecked += lastChecked
-                    baseOnline += lastOnline
-                    baseOffline += lastOffline
-                    _healthProgress.value = HealthCheckProgress(
-                        checked = baseChecked,
-                        total = maxOf(totalDue, baseChecked),
-                        online = baseOnline,
-                        offline = baseOffline,
-                        isRunning = true
+                    repository.runHealthCheck(
+                        channels = batch,
+                        maxConcurrency = AUTO_SCAN_CONCURRENCY,
+                        onProgress = null
                     )
+                    delay(AUTO_BATCH_PAUSE_MS)
                 }
-                _healthProgress.value = HealthCheckProgress(
-                    checked = baseChecked,
-                    total = maxOf(totalDue, baseChecked),
-                    online = baseOnline,
-                    offline = baseOffline,
-                    isRunning = false
-                )
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                _healthProgress.update { it.copy(isRunning = false) }
+                // Falhas silenciosas: a proxima rodada tenta novamente
             }
         }
     }
@@ -307,6 +298,7 @@ class HomeViewModel(
 
     fun startBatchHealthCheck(limit: Int = 500) {
         if (_healthProgress.value.isRunning || healthCheckJob?.isActive == true) return
+        autoHealthJob?.cancel()
         viewModelScope.launch {
             val staleBefore = System.currentTimeMillis() - AUTO_STALE_AFTER_MS
             val targets = repository.getChannelsDueForHealthCheck(staleBefore, limit)
@@ -338,8 +330,12 @@ class HomeViewModel(
     ) {
         if (targets.isEmpty()) return
         healthCheckJob?.cancel()
+        autoHealthJob?.cancel()
         healthCheckJob = viewModelScope.launch {
-            repository.runHealthCheck(targets) { progress ->
+            repository.runHealthCheck(
+                channels = targets,
+                maxConcurrency = MANUAL_SCAN_CONCURRENCY
+            ) { progress ->
                 _healthProgress.value = progress
             }
             val done = _healthProgress.value

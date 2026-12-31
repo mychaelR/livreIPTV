@@ -6,6 +6,7 @@ import androidx.room.withTransaction
 import com.livreiptv.app.data.local.AppDatabase
 import com.livreiptv.app.data.local.ChannelEntity
 import com.livreiptv.app.data.local.GroupEntity
+import com.livreiptv.app.data.local.HealthCheckEntity
 import com.livreiptv.app.data.local.HomeCounts
 import com.livreiptv.app.data.local.PlaylistSourceEntity
 import com.livreiptv.app.data.parser.ChannelQuality
@@ -119,8 +120,12 @@ class ChannelRepository(
         }
 
     /**
-     * Retorna o canal clicado seguido das fontes alternativas (outras listas)
-     * para o mesmo canal logico, sem URLs duplicadas.
+     * Retorna todas as fontes possiveis do mesmo canal logico (outras listas/URLs),
+     * ordenadas pela melhor experiencia real de reproducao:
+     *  - online antes de nao verificado/offline;
+     *  - maior playbackScore (sucessos, falhas e travamentos reais);
+     *  - menos travamentos/falhas, menor tempo de inicio, melhor qualidade e menor id.
+     * Assim o app escolhe a lista que realmente toca melhor, nao apenas a de maior qualidade.
      */
     suspend fun getPlaybackCandidates(channelId: Long): List<ChannelEntity> =
         withContext(Dispatchers.IO) {
@@ -134,7 +139,9 @@ class ChannelRepository(
             } else {
                 emptyList()
             }
-            (listOf(primary) + alternatives).distinctBy { it.streamUrl }
+            (listOf(primary) + alternatives)
+                .distinctBy { it.streamUrl }
+                .sortedWith(playbackCandidateComparator)
         }
 
     suspend fun setFavorite(channelId: Long, favorite: Boolean) = withContext(Dispatchers.IO) {
@@ -189,52 +196,101 @@ class ChannelRepository(
     }
 
     suspend fun markChannelOffline(channelId: Long) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
         channelDao.updateHealth(
             id = channelId,
             status = com.livreiptv.app.data.local.HealthStatus.OFFLINE,
-            checkedAt = System.currentTimeMillis()
+            checkedAt = now
         )
+        touchHealthCheck(channelId, now)
     }
 
     suspend fun markChannelOnline(channelId: Long) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
         channelDao.updateHealth(
             id = channelId,
             status = com.livreiptv.app.data.local.HealthStatus.ONLINE,
-            checkedAt = System.currentTimeMillis()
+            checkedAt = now
         )
+        touchHealthCheck(channelId, now)
     }
 
     suspend fun markChannelHealth(channelId: Long, online: Boolean) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
         channelDao.updateHealth(
             id = channelId,
             status = if (online) com.livreiptv.app.data.local.HealthStatus.ONLINE
             else com.livreiptv.app.data.local.HealthStatus.OFFLINE,
-            checkedAt = System.currentTimeMillis()
+            checkedAt = now
         )
+        touchHealthCheck(channelId, now)
+    }
+
+    suspend fun recordPlaybackSuccess(channelId: Long, startupMs: Int) =
+        withContext(Dispatchers.IO) {
+            if (channelId <= 0L) return@withContext
+            val now = System.currentTimeMillis()
+            channelDao.recordPlaybackSuccess(
+                id = channelId,
+                startupMs = startupMs.coerceAtLeast(0),
+                checkedAt = now
+            )
+            touchHealthCheck(channelId, now)
+        }
+
+    suspend fun recordPlaybackFailure(channelId: Long, markOffline: Boolean) =
+        withContext(Dispatchers.IO) {
+            if (channelId <= 0L) return@withContext
+            val now = System.currentTimeMillis()
+            channelDao.recordPlaybackFailure(
+                id = channelId,
+                markOffline = markOffline,
+                checkedAt = now
+            )
+            touchHealthCheck(channelId, now)
+        }
+
+    suspend fun recordPlaybackStall(channelId: Long) =
+        withContext(Dispatchers.IO) {
+            if (channelId <= 0L) return@withContext
+            channelDao.recordPlaybackStall(channelId)
+        }
+
+    private suspend fun touchHealthCheck(channelId: Long, checkedAt: Long) {
+        channelDao.upsertHealthChecks(listOf(HealthCheckEntity(channelId = channelId, lastCheckedAt = checkedAt)))
     }
 
     suspend fun runHealthCheck(
         channels: List<ChannelEntity>,
-        onProgress: (HealthCheckProgress) -> Unit
+        maxConcurrency: Int = 8,
+        onProgress: ((HealthCheckProgress) -> Unit)? = null
     ) {
         val mutex = Mutex()
-        val pendingOnline = mutableListOf<Long>()
-        val pendingOffline = mutableListOf<Long>()
+        val previousStatus = HashMap<Long, Int>(channels.size * 2)
+        channels.forEach { previousStatus[it.id] = it.healthStatus }
+        // Só grava em channels quando o status muda (online/offline/desconhecido).
+        // O horário da checagem vai para health_checks, que não invalida as consultas da UI.
+        val pendingTurnedOnline = mutableListOf<Long>()
+        val pendingTurnedOffline = mutableListOf<Long>()
+        val pendingChecked = mutableListOf<Long>()
         var lastFlushTime = System.currentTimeMillis()
 
         suspend fun flush(force: Boolean) {
             val onlineBatch: List<Long>
             val offlineBatch: List<Long>
+            val checkedBatch: List<Long>
             val now = System.currentTimeMillis()
             mutex.withLock {
                 val shouldFlush = force ||
-                    (pendingOnline.size + pendingOffline.size) >= 25 ||
-                    (now - lastFlushTime) >= 800L
+                    pendingChecked.size >= HEALTH_FLUSH_SIZE ||
+                    (now - lastFlushTime) >= HEALTH_FLUSH_INTERVAL_MS
                 if (!shouldFlush) return
-                onlineBatch = pendingOnline.toList()
-                offlineBatch = pendingOffline.toList()
-                pendingOnline.clear()
-                pendingOffline.clear()
+                onlineBatch = pendingTurnedOnline.toList()
+                offlineBatch = pendingTurnedOffline.toList()
+                checkedBatch = pendingChecked.toList()
+                pendingTurnedOnline.clear()
+                pendingTurnedOffline.clear()
+                pendingChecked.clear()
                 lastFlushTime = now
             }
             if (onlineBatch.isNotEmpty()) {
@@ -243,17 +299,30 @@ class ChannelRepository(
             if (offlineBatch.isNotEmpty()) {
                 channelDao.updateHealthBatch(offlineBatch, com.livreiptv.app.data.local.HealthStatus.OFFLINE, now)
             }
+            if (checkedBatch.isNotEmpty()) {
+                for (chunk in checkedBatch.chunked(200)) {
+                    channelDao.upsertHealthChecks(
+                        chunk.map { HealthCheckEntity(channelId = it, lastCheckedAt = now) }
+                    )
+                }
+            }
         }
 
         try {
             healthChecker.checkChannels(
                 channels = channels,
+                maxConcurrency = maxConcurrency,
                 onChannelResult = { id, status, _ ->
+                    val previous = previousStatus[id] ?: com.livreiptv.app.data.local.HealthStatus.UNKNOWN
                     mutex.withLock {
-                        if (status == com.livreiptv.app.data.local.HealthStatus.ONLINE) {
-                            pendingOnline.add(id)
-                        } else {
-                            pendingOffline.add(id)
+                        pendingChecked.add(id)
+                        if (status != previous) {
+                            if (status == com.livreiptv.app.data.local.HealthStatus.ONLINE) {
+                                pendingTurnedOnline.add(id)
+                            } else {
+                                pendingTurnedOffline.add(id)
+                            }
+                            previousStatus[id] = status
                         }
                     }
                     flush(force = false)
@@ -560,6 +629,7 @@ class ChannelRepository(
 
     suspend fun removeSource(sourceId: Long) = withContext(Dispatchers.IO) {
         database.withTransaction {
+            channelDao.deleteHealthChecksBySource(sourceId)
             channelDao.deleteBySource(sourceId)
             sourceDao.deleteById(sourceId)
         }
@@ -576,6 +646,22 @@ class ChannelRepository(
         return fastHashHex(raw)
     }
 
+    private fun healthRank(status: Int): Int = when (status) {
+        com.livreiptv.app.data.local.HealthStatus.ONLINE -> 0
+        com.livreiptv.app.data.local.HealthStatus.UNKNOWN -> 1
+        else -> 2
+    }
+
+    private val playbackCandidateComparator: Comparator<ChannelEntity> =
+        compareBy<ChannelEntity> { healthRank(it.healthStatus) }
+            .thenByDescending { it.playbackScore }
+            .thenByDescending { it.playbackSuccesses }
+            .thenBy { it.playbackStalls }
+            .thenBy { it.playbackFailures }
+            .thenBy { if (it.lastStartupMs > 0) it.lastStartupMs else Int.MAX_VALUE }
+            .thenByDescending { it.qualityRank }
+            .thenBy { it.id }
+
     /**
      * FNV-1a 64-bit: ~50x mais rápido que MessageDigest SHA-1 + String.format em listas grandes.
      */
@@ -586,5 +672,10 @@ class ChannelRepository(
             hash *= 0x100000001b3L
         }
         return java.lang.Long.toUnsignedString(hash, 16).padStart(16, '0')
+    }
+
+    companion object {
+        private const val HEALTH_FLUSH_SIZE = 60
+        private const val HEALTH_FLUSH_INTERVAL_MS = 2_500L
     }
 }

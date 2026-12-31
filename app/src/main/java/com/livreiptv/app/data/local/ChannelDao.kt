@@ -84,8 +84,14 @@ interface ChannelDao {
                             (CASE c2.healthStatus WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END)
                                 = (CASE c.healthStatus WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END)
                             AND (
-                                c2.qualityRank > c.qualityRank
-                                OR (c2.qualityRank = c.qualityRank AND c2.id < c.id)
+                                c2.playbackScore > c.playbackScore
+                                OR (
+                                    c2.playbackScore = c.playbackScore
+                                    AND (
+                                        c2.qualityRank > c.qualityRank
+                                        OR (c2.qualityRank = c.qualityRank AND c2.id < c.id)
+                                    )
+                                )
                             )
                         )
                     )
@@ -196,9 +202,10 @@ interface ChannelDao {
           AND c.id != :excludeId
         ORDER BY
           CASE c.healthStatus WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END ASC,
+          c.playbackScore DESC,
           c.qualityRank DESC,
           c.id ASC
-        LIMIT 12
+        LIMIT 16
         """
     )
     suspend fun getAlternatives(contentType: Int, baseName: String, excludeId: Long): List<ChannelEntity>
@@ -207,10 +214,19 @@ interface ChannelDao {
         """
         SELECT c.* FROM channels c
         LEFT JOIN groups g ON g.originalName = c.originalGroup
+        LEFT JOIN health_checks h ON h.channelId = c.id
         WHERE c.isHidden = 0
           AND (g.isHidden IS NULL OR g.isHidden = 0)
-          AND (c.healthStatus = 0 OR c.lastCheckedAt < :staleBefore)
-        ORDER BY c.isFavorite DESC, c.qualityRank DESC, c.id ASC
+          AND (
+              c.healthStatus = 0
+              OR h.lastCheckedAt IS NULL
+              OR h.lastCheckedAt < :staleBefore
+          )
+        ORDER BY
+          CASE c.healthStatus WHEN 0 THEN 0 WHEN 2 THEN 1 ELSE 2 END ASC,
+          c.isFavorite DESC,
+          c.qualityRank DESC,
+          c.id ASC
         LIMIT :limit
         """
     )
@@ -220,12 +236,23 @@ interface ChannelDao {
         """
         SELECT COUNT(*) FROM channels c
         LEFT JOIN groups g ON g.originalName = c.originalGroup
+        LEFT JOIN health_checks h ON h.channelId = c.id
         WHERE c.isHidden = 0
           AND (g.isHidden IS NULL OR g.isHidden = 0)
-          AND (c.healthStatus = 0 OR c.lastCheckedAt < :staleBefore)
+          AND (
+              c.healthStatus = 0
+              OR h.lastCheckedAt IS NULL
+              OR h.lastCheckedAt < :staleBefore
+          )
         """
     )
     suspend fun countDueForHealthCheck(staleBefore: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertHealthChecks(rows: List<HealthCheckEntity>)
+
+    @Query("DELETE FROM health_checks WHERE channelId IN (SELECT id FROM channels WHERE sourceId = :sourceId)")
+    suspend fun deleteHealthChecksBySource(sourceId: Long)
 
     @Query("SELECT * FROM channels WHERE sourceId = :sourceId")
     suspend fun getBySource(sourceId: Long): List<ChannelEntity>
@@ -253,6 +280,50 @@ interface ChannelDao {
 
     @Query("UPDATE channels SET healthStatus = :status, lastCheckedAt = :checkedAt WHERE id = :id")
     suspend fun updateHealth(id: Long, status: Int, checkedAt: Long)
+
+    /**
+     * Registra reproducao bem-sucedida: aumenta a pontuacao de qualidade real,
+     * guarda a media do tempo de inicio e confirma que o link esta online.
+     */
+    @Query(
+        """
+        UPDATE channels SET
+            playbackSuccesses = playbackSuccesses + 1,
+            playbackScore = MIN(100, playbackScore + 8),
+            lastStartupMs = CASE WHEN :startupMs > 0 THEN ((lastStartupMs * 2) + :startupMs) / 3 ELSE lastStartupMs END,
+            healthStatus = 1,
+            lastCheckedAt = :checkedAt
+        WHERE id = :id
+        """
+    )
+    suspend fun recordPlaybackSuccess(id: Long, startupMs: Int, checkedAt: Long)
+
+    /**
+     * Registra falha de reproducao: reduz a pontuacao e, quando o erro veio
+     * do servidor/canal, marca como offline para priorizar outras fontes.
+     */
+    @Query(
+        """
+        UPDATE channels SET
+            playbackFailures = playbackFailures + 1,
+            playbackScore = MAX(-100, playbackScore - 15),
+            healthStatus = CASE WHEN :markOffline = 1 THEN 2 ELSE healthStatus END,
+            lastCheckedAt = :checkedAt
+        WHERE id = :id
+        """
+    )
+    suspend fun recordPlaybackFailure(id: Long, markOffline: Boolean, checkedAt: Long)
+
+    /** Registra travamento/buffering depois que o canal ja estava tocando. */
+    @Query(
+        """
+        UPDATE channels SET
+            playbackStalls = playbackStalls + 1,
+            playbackScore = MAX(-100, playbackScore - 5)
+        WHERE id = :id
+        """
+    )
+    suspend fun recordPlaybackStall(id: Long)
 
     @Query("UPDATE channels SET healthStatus = :status, lastCheckedAt = :checkedAt WHERE id IN (:ids)")
     suspend fun updateHealthBatch(ids: List<Long>, status: Int, checkedAt: Long)

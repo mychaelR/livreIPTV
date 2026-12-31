@@ -47,7 +47,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -138,14 +137,20 @@ fun HomeScreen(
         }
     }
 
-    // Seleciona automaticamente o primeiro canal visível para preview se nenhum estiver selecionado
-    LaunchedEffect(state.visibleChannels) {
+    // Mantém o preview estável durante scans em background:
+    // só troca o canal selecionado quando ele não pertence ao filtro atual
+    // (mudança de categoria/aba) ou quando ainda não há nenhum selecionado.
+    LaunchedEffect(state.visibleChannels, state.selectedTab, state.selectedGroupOriginal) {
         val current = selectedChannel
-        if (current == null || state.visibleChannels.none { it.id == current.id }) {
-            selectedChannel = state.visibleChannels.firstOrNull()
-        } else {
-            // Mantém o objeto atualizado (ex.: isFavorite / healthStatus)
-            selectedChannel = state.visibleChannels.find { it.id == current.id } ?: current
+        val updated = current?.let { c -> state.visibleChannels.find { it.id == c.id } }
+        if (updated != null) {
+            selectedChannel = updated
+            return@LaunchedEffect
+        }
+        val currentStillMatchesFilter = current != null && matchesCurrentFilter(current, state)
+        if (!currentStillMatchesFilter) {
+            val firstMatch = state.visibleChannels.firstOrNull { matchesCurrentFilter(it, state) }
+            if (firstMatch != null) selectedChannel = firstMatch
         }
     }
 
@@ -249,26 +254,42 @@ fun HomeScreen(
                 // Ações compactas
                 Box {
                     IconButton(
-                        onClick = {
-                            if (healthProgress.isRunning) viewModel.cancelHealthCheck()
-                            else showHealthMenu = true
-                        },
+                        onClick = { showHealthMenu = true },
                         modifier = Modifier.tvFocusable(
                             shape = CircleShape,
                             focusedBorderWidth = 2.dp,
                             focusedScale = 1.05f
                         )
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.NetworkCheck,
-                            contentDescription = "Verificar links",
-                            tint = if (healthProgress.isRunning) Color(0xFF4ADE80) else Color.White
-                        )
+                        if (healthProgress.isRunning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = Color(0xFF4ADE80)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.NetworkCheck,
+                                contentDescription = "Verificar links",
+                                tint = Color.White
+                            )
+                        }
                     }
                     DropdownMenu(
                         expanded = showHealthMenu,
                         onDismissRequest = { showHealthMenu = false }
                     ) {
+                        if (healthProgress.isRunning) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text("Parar verificação (${healthProgress.checked}/${healthProgress.total})")
+                                },
+                                onClick = {
+                                    showHealthMenu = false
+                                    viewModel.cancelHealthCheck()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Verificar visíveis (${state.visibleChannels.size})") },
                             onClick = {
@@ -331,35 +352,6 @@ fun HomeScreen(
                     )
                 ) {
                     Icon(Icons.Default.CloudDownload, contentDescription = "Fontes", tint = Color.White)
-                }
-            }
-
-            if (healthProgress.isRunning) {
-                Spacer(Modifier.height(6.dp))
-                val ratio = if (healthProgress.total > 0) {
-                    healthProgress.checked.toFloat() / healthProgress.total.toFloat()
-                } else 0f
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF17203A))
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "Scan: ${healthProgress.checked}/${healthProgress.total} (✓ ${healthProgress.online} · ✕ ${healthProgress.offline})",
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 11.sp
-                    )
-                    LinearProgressIndicator(
-                        progress = { ratio },
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = viewModel::cancelHealthCheck) {
-                        Text("Parar", fontSize = 11.sp)
-                    }
                 }
             }
 
@@ -668,6 +660,26 @@ fun HomeScreen(
     }
 }
 
+private fun matchesCurrentFilter(channel: ChannelEntity, state: HomeUiState): Boolean {
+    val tabMatches = when (state.selectedTab) {
+        HomeTab.LIVE -> channel.contentType == com.livreiptv.app.data.local.ChannelContentType.LIVE
+        HomeTab.MOVIES -> channel.contentType == com.livreiptv.app.data.local.ChannelContentType.MOVIE
+        HomeTab.SERIES -> channel.contentType == com.livreiptv.app.data.local.ChannelContentType.SERIES
+        HomeTab.FAVORITES -> channel.isFavorite
+    }
+    if (!tabMatches) return false
+    val groupFilter = state.selectedGroupOriginal
+    if (groupFilter != null && channel.originalGroup != groupFilter) return false
+    val query = state.searchQuery.trim()
+    if (query.isNotEmpty()) {
+        val inName = channel.displayName.contains(query, ignoreCase = true) ||
+            channel.originalName.contains(query, ignoreCase = true)
+        val inGroup = channel.originalGroup.contains(query, ignoreCase = true)
+        if (!inName && !inGroup) return false
+    }
+    return true
+}
+
 @Composable
 private fun TopSectionPill(
     label: String,
@@ -825,10 +837,11 @@ private fun ChannelLivePreviewBox(
         val loaded = runCatching { loadCandidates(channel.id) }.getOrNull().orEmpty()
         val urls = loaded.map { it.streamUrl }.filter { it.isNotBlank() }.distinct()
         if (urls.isEmpty()) return@LaunchedEffect
-        val ordered = if (urls.first() == channel.streamUrl) {
+        // Usa a ordem de melhor reproducao calculada pelo repositorio
+        val ordered = if (urls.contains(channel.streamUrl)) {
             urls
         } else {
-            listOf(channel.streamUrl) + urls.filter { it != channel.streamUrl }
+            listOf(channel.streamUrl) + urls
         }
         candidateUrls = ordered
     }

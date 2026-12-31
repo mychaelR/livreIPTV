@@ -5,13 +5,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.livreiptv.app.ui.player.PlaybackCandidate
 import com.livreiptv.app.ui.player.PlayerScreen
@@ -47,11 +51,33 @@ class MainActivity : ComponentActivity() {
                     factory = HomeViewModel.Factory(repository)
                 )
                 var currentScreen by rememberSaveable { mutableStateOf(AppScreen.DASHBOARD) }
-                var playingChannelId by rememberSaveable { mutableLongStateOf(-1L) }
                 var playingChannelName by rememberSaveable { mutableStateOf("") }
                 var playingStreamUrl by rememberSaveable { mutableStateOf("") }
                 var playingCandidates by remember { mutableStateOf<List<PlaybackCandidate>>(emptyList()) }
                 val scope = rememberCoroutineScope()
+                val lifecycleOwner = LocalLifecycleOwner.current
+
+                // Pausa a verificacao automatica quando o app vai para segundo plano
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        when (event) {
+                            Lifecycle.Event.ON_START -> homeViewModel.setAppVisible(true)
+                            Lifecycle.Event.ON_STOP -> homeViewModel.setAppVisible(false)
+                            else -> Unit
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    homeViewModel.setAppVisible(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+                    onDispose {
+                        lifecycleOwner.lifecycle.removeObserver(observer)
+                    }
+                }
+
+                // Enquanto o player estiver aberto, o scan automatico fica pausado
+                // para nao competir por rede/CPU com o video.
+                LaunchedEffect(currentScreen) {
+                    homeViewModel.setPlaybackActive(currentScreen == AppScreen.PLAYER)
+                }
 
                 // Suporte ao botão "Voltar" do controle remoto / Android
                 BackHandler(enabled = currentScreen != AppScreen.DASHBOARD) {
@@ -75,14 +101,19 @@ class MainActivity : ComponentActivity() {
                                 }
                                 currentScreen = AppScreen.BROWSE
                             },
-                            onAutoMarkOffline = { id ->
+                            onPlaybackSuccess = { id, startupMs ->
                                 scope.launch {
-                                    repository.markChannelOffline(id)
+                                    repository.recordPlaybackSuccess(id, startupMs)
                                 }
                             },
-                            onMarkOnline = { id ->
+                            onPlaybackFailure = { id, markOffline ->
                                 scope.launch {
-                                    repository.markChannelOnline(id)
+                                    repository.recordPlaybackFailure(id, markOffline)
+                                }
+                            },
+                            onPlaybackStall = { id ->
+                                scope.launch {
+                                    repository.recordPlaybackStall(id)
                                 }
                             }
                         )
@@ -131,29 +162,24 @@ class MainActivity : ComponentActivity() {
                             onOpenSources = { currentScreen = AppScreen.SOURCES },
                             onOpenHidden = { currentScreen = AppScreen.HIDDEN },
                             onChannelClick = { channel ->
-                                playingChannelId = channel.id
-                                playingChannelName = channel.displayName
-                                playingStreamUrl = channel.streamUrl
-                                playingCandidates = listOf(
-                                    PlaybackCandidate(
-                                        channelId = channel.id,
-                                        channelName = channel.displayName,
-                                        streamUrl = channel.streamUrl
-                                    )
-                                )
-                                currentScreen = AppScreen.PLAYER
-                                // Carrega alternativas em outras listas para fallback automático
+                                // A consulta e local (SQLite) e leva poucos milissegundos:
+                                // carrega as melhores fontes antes de abrir para ja iniciar
+                                // na lista com melhor reproducao, sem recarregar depois.
                                 scope.launch {
-                                    val loaded = homeViewModel.getPlaybackCandidates(channel.id)
-                                    if (playingChannelId == channel.id && loaded.isNotEmpty()) {
-                                        playingCandidates = loaded.map {
-                                            PlaybackCandidate(
-                                                channelId = it.id,
-                                                channelName = it.displayName,
-                                                streamUrl = it.streamUrl
-                                            )
-                                        }
+                                    val loaded = runCatching {
+                                        homeViewModel.getPlaybackCandidates(channel.id)
+                                    }.getOrNull().orEmpty()
+                                    val ordered = if (loaded.isNotEmpty()) loaded else listOf(channel)
+                                    playingChannelName = channel.displayName
+                                    playingStreamUrl = ordered.first().streamUrl
+                                    playingCandidates = ordered.map {
+                                        PlaybackCandidate(
+                                            channelId = it.id,
+                                            channelName = it.displayName,
+                                            streamUrl = it.streamUrl
+                                        )
                                     }
+                                    currentScreen = AppScreen.PLAYER
                                 }
                             }
                         )

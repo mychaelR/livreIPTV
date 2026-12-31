@@ -12,9 +12,10 @@ import com.livreiptv.app.data.parser.GroupNameFormatter
     entities = [
         PlaylistSourceEntity::class,
         ChannelEntity::class,
-        GroupEntity::class
+        GroupEntity::class,
+        HealthCheckEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -56,33 +57,58 @@ abstract class AppDatabase : RoomDatabase() {
                         "ON channels(lastCheckedAt)"
                 )
 
-                // Normaliza grupos hierarquicos ja salvos: "Canal aberto > Globo" -> "Globo"
-                val legacyGroups = mutableListOf<Triple<String, String?, Int>>()
-                db.query("SELECT originalName, customName, isHidden FROM groups").use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val name = cursor.getString(0) ?: continue
-                        val customName = if (cursor.isNull(1)) null else cursor.getString(1)
-                        legacyGroups.add(Triple(name, customName, cursor.getInt(2)))
-                    }
+                normalizeExistingGroups(db)
+            }
+        }
+
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE channels ADD COLUMN playbackScore INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE channels ADD COLUMN playbackSuccesses INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE channels ADD COLUMN playbackFailures INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE channels ADD COLUMN playbackStalls INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE channels ADD COLUMN lastStartupMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS health_checks (" +
+                        "channelId INTEGER NOT NULL, " +
+                        "lastCheckedAt INTEGER NOT NULL, " +
+                        "PRIMARY KEY(channelId))"
+                )
+                normalizeExistingGroups(db)
+            }
+        }
+
+        /**
+         * Normaliza grupos ja salvos e mescla categorias duplicadas:
+         * "Canal aberto > Globo HD" -> "Globo", "Abertos HD" -> "Abertos".
+         */
+        private fun normalizeExistingGroups(db: SupportSQLiteDatabase) {
+            val legacyGroups = mutableListOf<Triple<String, String?, Int>>()
+            db.query("SELECT originalName, customName, isHidden FROM groups").use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(0) ?: continue
+                    val customName = if (cursor.isNull(1)) null else cursor.getString(1)
+                    legacyGroups.add(Triple(name, customName, cursor.getInt(2)))
                 }
-                for ((raw, custom, hidden) in legacyGroups) {
-                    val leaf = GroupNameFormatter.leafName(raw)
-                    if (leaf == raw) continue
-                    db.execSQL(
-                        "UPDATE channels SET originalGroup = ? WHERE originalGroup = ?",
-                        arrayOf(leaf, raw)
-                    )
-                    db.execSQL(
-                        "INSERT OR IGNORE INTO groups (originalName, customName, isHidden) VALUES (?, ?, ?)",
-                        arrayOf(leaf, custom, hidden)
-                    )
-                    db.execSQL(
-                        "UPDATE groups SET isHidden = CASE WHEN ? != 0 THEN 1 ELSE isHidden END, " +
-                            "customName = COALESCE(customName, ?) WHERE originalName = ?",
-                        arrayOf(hidden, custom, leaf)
-                    )
-                    db.execSQL("DELETE FROM groups WHERE originalName = ?", arrayOf(raw))
-                }
+            }
+            for ((raw, custom, hidden) in legacyGroups) {
+                val leaf = GroupNameFormatter.leafName(raw)
+                if (leaf == raw) continue
+                db.execSQL(
+                    "UPDATE channels SET originalGroup = ? WHERE originalGroup = ?",
+                    arrayOf(leaf, raw)
+                )
+                db.execSQL(
+                    "INSERT OR IGNORE INTO groups (originalName, customName, isHidden) VALUES (?, ?, ?)",
+                    arrayOf(leaf, custom, hidden)
+                )
+                // Mantem o estado do grupo canonico ja existente (nao deixa um alias
+                // antigo ocultar uma categoria inteira apos a unificacao).
+                db.execSQL(
+                    "UPDATE groups SET customName = COALESCE(customName, ?) WHERE originalName = ?",
+                    arrayOf(custom, leaf)
+                )
+                db.execSQL("DELETE FROM groups WHERE originalName = ?", arrayOf(raw))
             }
         }
 
@@ -93,7 +119,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "livre_iptv.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }

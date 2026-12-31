@@ -37,19 +37,20 @@ class StreamHealthChecker(
      */
     suspend fun checkChannels(
         channels: List<ChannelEntity>,
+        maxConcurrency: Int = this.maxConcurrency,
         onChannelResult: suspend (channelId: Long, status: Int, checkedAt: Long) -> Unit,
-        onProgress: (HealthCheckProgress) -> Unit
+        onProgress: ((HealthCheckProgress) -> Unit)? = null
     ) = withContext(Dispatchers.IO) {
         if (channels.isEmpty()) return@withContext
 
-        val semaphore = Semaphore(maxConcurrency)
+        val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
         val total = channels.size
         val checkedCount = AtomicInteger(0)
         val onlineCount = AtomicInteger(0)
         val offlineCount = AtomicInteger(0)
         val hostFailures = ConcurrentHashMap<String, AtomicInteger>()
 
-        onProgress(HealthCheckProgress(checked = 0, total = total, isRunning = true))
+        onProgress?.invoke(HealthCheckProgress(checked = 0, total = total, isRunning = true))
 
         coroutineScope {
             channels.map { channel ->
@@ -60,18 +61,21 @@ class StreamHealthChecker(
                         val now = System.currentTimeMillis()
                         onChannelResult(channel.id, status, now)
 
-                        val c = checkedCount.incrementAndGet()
-                        val on = if (isOnline) onlineCount.incrementAndGet() else onlineCount.get()
-                        val off = if (!isOnline) offlineCount.incrementAndGet() else offlineCount.get()
-                        onProgress(
-                            HealthCheckProgress(
-                                checked = c,
-                                total = total,
-                                online = on,
-                                offline = off,
-                                isRunning = c < total
+                        // Em verificacao silenciosa (background) nao aloca progresso por canal
+                        if (onProgress != null) {
+                            val c = checkedCount.incrementAndGet()
+                            val on = if (isOnline) onlineCount.incrementAndGet() else onlineCount.get()
+                            val off = if (!isOnline) offlineCount.incrementAndGet() else offlineCount.get()
+                            onProgress(
+                                HealthCheckProgress(
+                                    checked = c,
+                                    total = total,
+                                    online = on,
+                                    offline = off,
+                                    isRunning = c < total
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }.awaitAll()

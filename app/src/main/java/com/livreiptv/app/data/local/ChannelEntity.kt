@@ -53,7 +53,17 @@ data class ChannelEntity(
     val isHidden: Boolean = false,
     val healthStatus: Int = HealthStatus.UNKNOWN,
     val lastCheckedAt: Long = 0L,
-    val lastSeenAt: Long = System.currentTimeMillis()
+    val lastSeenAt: Long = System.currentTimeMillis(),
+    /**
+     * Pontuacao de reproducao real (nao apenas teste HTTP):
+     * aumenta quando o canal toca, diminui com falhas e travamentos.
+     * Usada para escolher a melhor fonte entre listas diferentes.
+     */
+    val playbackScore: Int = 0,
+    val playbackSuccesses: Int = 0,
+    val playbackFailures: Int = 0,
+    val playbackStalls: Int = 0,
+    val lastStartupMs: Int = 0
 ) {
     val displayName: String
         get() = customName?.takeIf { it.isNotBlank() } ?: originalName
